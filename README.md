@@ -43,8 +43,17 @@ Lightweight in-process multi-agent mesh extension for [pi](https://pi.dev) built
 
 ## Installation
 
+Install directly via pi:
+
 ```bash
-ln -s /home/eipi10/Work/pi-multi-agent ~/.pi/agent/extensions/multi-agent
+pi install git:github.com/forbidden-game/pi-multi-agent
+```
+
+Or clone and symlink locally for development:
+
+```bash
+git clone https://github.com/forbidden-game/pi-multi-agent.git
+ln -s "$(pwd)/pi-multi-agent" ~/.pi/agent/extensions/multi-agent
 ```
 
 Then run `/reload` inside pi.
