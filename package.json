@@ -1,0 +1,15 @@
+{
+  "name": "pi-multi-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight in-process multi-agent mesh extension for pi with direct P2P messaging, optional git worktree isolation, codemode-only subagents, and live status dashboard.",
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}
