@@ -65,6 +65,7 @@ interface InternalAgent {
 	currentActivity?: string;
 	waitingOn?: AgentId[];
 	unreadIds: Set<string>;
+	unreadWakeIds: Set<string>;
 	queuedCount: number;
 	usage: AgentUsage;
 	sessionFile?: string;
@@ -184,6 +185,7 @@ export class MultiAgentHub {
 			model: options.model,
 			thinkingLevel: options.thinkingLevel,
 			unreadIds: new Set(),
+			unreadWakeIds: new Set(),
 			queuedCount: 0,
 			usage: createEmptyUsage(),
 			sessionFile: options.sessionFile,
@@ -260,6 +262,7 @@ export class MultiAgentHub {
 			model: input.model,
 			thinkingLevel: input.thinkingLevel,
 			unreadIds: new Set(),
+			unreadWakeIds: new Set(),
 			queuedCount: 0,
 			usage: createEmptyUsage(),
 			sessionFile: input.sessionFile,
@@ -369,12 +372,22 @@ export class MultiAgentHub {
 		return agent !== undefined && agent.unreadIds.size > 0;
 	}
 
+	isUnreadWakeMail(agentId: AgentId, envelopeId: string): boolean {
+		const agent = this.agents.get(agentId);
+		return agent !== undefined && agent.unreadWakeIds.has(envelopeId);
+	}
+
+	hasPendingWakes(agentId: AgentId): boolean {
+		const agent = this.agents.get(agentId);
+		return agent !== undefined && agent.wakes.hasPending;
+	}
+
 	markMailRead(agentId: AgentId, envelopeIds: Iterable<string>): MailEnvelope[] {
 		const agent = this.agents.get(agentId);
-		if (!agent || agent.unreadIds.size === 0) return [];
+		if (!agent || (agent.unreadIds.size === 0 && agent.unreadWakeIds.size === 0)) return [];
 		const targetIds = new Set<string>();
 		for (const id of envelopeIds) {
-			if (agent.unreadIds.has(id)) targetIds.add(id);
+			if (agent.unreadIds.has(id) || agent.unreadWakeIds.has(id)) targetIds.add(id);
 		}
 		if (targetIds.size === 0) return [];
 		const read: MailEnvelope[] = [];
@@ -384,7 +397,10 @@ export class MultiAgentHub {
 				read.push(env);
 			}
 		}
-		for (const id of targetIds) agent.unreadIds.delete(id);
+		for (const id of targetIds) {
+			agent.unreadIds.delete(id);
+			agent.unreadWakeIds.delete(id);
+		}
 		this.emitChange();
 		return read;
 	}
@@ -512,6 +528,7 @@ export class MultiAgentHub {
 		for (const recipient of recipients) {
 			if (!isDirectHumanReply) {
 				recipient.unreadIds.add(envelope.id);
+				if (triggerTurn) recipient.unreadWakeIds.add(envelope.id);
 			}
 			recipient.lastActiveAt = now;
 			if (triggerTurn) recipient.idleSince = undefined;
@@ -529,6 +546,8 @@ export class MultiAgentHub {
 					if (triggerTurn && result !== "queued") this.startMail(recipient.id, envelope.id);
 				} catch (error) {
 					recipient.wakes.cancel(envelope.id);
+					recipient.unreadIds.delete(envelope.id);
+					recipient.unreadWakeIds.delete(envelope.id);
 					deliveryErrors.push(`${recipient.id}: ${error instanceof Error ? error.message : String(error)}`);
 				}
 			}

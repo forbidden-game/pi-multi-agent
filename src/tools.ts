@@ -9,7 +9,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { MultiAgentHub } from "./hub.ts";
-import { MAIL_CUSTOM_TYPE } from "./mail.ts";
+import { hasPendingWakeMailInBoundary, MAIL_CUSTOM_TYPE } from "./mail.ts";
 import {
 	type AgentId,
 	type AgentSnapshot,
@@ -28,7 +28,9 @@ import {
 export {
 	buildMailDeliveryPayload,
 	formatMailForPrompt,
+	hasPendingWakeMailInBoundary,
 	MAIL_CUSTOM_TYPE,
+	type MailDeliveryContext,
 	type MailDeliveryPayload,
 	type MailSendOptions,
 } from "./mail.ts";
@@ -89,26 +91,75 @@ function truncateToolText(text: string): string {
  * (`main` or spawned subagent). All tools use `exposure: "model-only"` so they remain directly
  * callable under `codemode.mode = "only"` and never occupy QuickJS codemode worker slots.
  */
-export function registerMeshTools(pi: ExtensionAPI, selfId: AgentId, coordinator: CoordinatorAPI): void {
-	// Both main and workers process queued mail here, in the order Pi actually presents it.
+export interface MeshToolHooks {
+	/** Called when entering/leaving the post-handler tail of `agent_before_settle`. */
+	onBeforeSettleState?: (inBeforeSettle: boolean) => void;
+}
+
+export function registerMeshTools(
+	pi: ExtensionAPI,
+	selfId: AgentId,
+	coordinator: CoordinatorAPI,
+	hooks: MeshToolHooks = {},
+): void {
+	// Idle-wake mail arrives through message_start; mid-run buffered mail flushes via
+	// _appendCustomMessage and activates its wake when it reaches the next model request's context.
 	pi.on("message_start", ({ message }) => {
 		if (message.role !== "custom" || message.customType !== MAIL_CUSTOM_TYPE) return;
 		const details = message.details as MailMessageDetails | undefined;
 		if (details?.envelopeId) coordinator.hub.startMail(selfId, details.envelopeId);
 	});
 
-	// Mark mail read only when the envelope is actually present in a model request's context.
-	// This clears inbox mail flushed mid-run (at turn_end) on the next LLM turn without
-	// prematurely clearing messages still buffered while streaming.
+	pi.on("agent_start", () => {
+		hooks.onBeforeSettleState?.(false);
+	});
+
+	pi.on("turn_start", () => {
+		hooks.onBeforeSettleState?.(false);
+	});
+
+	pi.on("agent_settled", () => {
+		hooks.onBeforeSettleState?.(false);
+	});
+
+	// Mark mail read and activate buffered wakes only when the envelope actually reaches
+	// a model request's context.
 	pi.on("context", ({ messages }) => {
-		if (!coordinator.hub.hasUnreadMail(selfId)) return;
+		const hasUnread = coordinator.hub.hasUnreadMail(selfId);
+		const hasPendingWakes = coordinator.hub.hasPendingWakes(selfId);
+		if (!hasUnread && !hasPendingWakes) return;
+
 		const seenIds: string[] = [];
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== MAIL_CUSTOM_TYPE) continue;
 			const details = message.details as MailMessageDetails | undefined;
-			if (details?.envelopeId) seenIds.push(details.envelopeId);
+			if (!details?.envelopeId) continue;
+			seenIds.push(details.envelopeId);
+			if (hasPendingWakes) coordinator.hub.startMail(selfId, details.envelopeId);
 		}
-		if (seenIds.length > 0) coordinator.hub.markMailRead(selfId, seenIds);
+		if (hasUnread && seenIds.length > 0) coordinator.hub.markMailRead(selfId, seenIds);
+	});
+
+	// If a turn is about to finish without tool calls while unread waking mail (followUp/steer)
+	// arrived during the turn, request a single continuation turn so all arrived mail is handled
+	// together instead of waiting for run-end one-at-a-time replay.
+	pi.on("turn_end", (event) => {
+		if (event.outcome !== "completed" || event.toolResults.length > 0) return undefined;
+		if (hasPendingWakeMailInBoundary(event.context, (id) => coordinator.hub.isUnreadWakeMail(selfId, id))) {
+			return { continue: true };
+		}
+		return undefined;
+	});
+
+	// Catch waking mail that slipped in between turn_end and settlement.
+	pi.on("agent_before_settle", (event) => {
+		if (event.outcome !== "completed") return undefined;
+		if (hasPendingWakeMailInBoundary(event.context, (id) => coordinator.hub.isUnreadWakeMail(selfId, id))) {
+			hooks.onBeforeSettleState?.(false);
+			return { continue: true };
+		}
+		hooks.onBeforeSettleState?.(true);
+		return undefined;
 	});
 
 	const sendParams = Type.Object({
@@ -123,7 +174,7 @@ export function registerMeshTools(pi: ExtensionAPI, selfId: AgentId, coordinator
 		delivery: Type.Optional(
 			StringEnum(["followUp", "steer", "inbox"] as const, {
 				description:
-					'Delivery mode: "followUp" (default for P2P; wakes idle agent or queues after current turn), "steer" (interrupts after current tool calls), "inbox" (default for broadcast "*"; silent, does not trigger a turn).',
+					'Delivery mode: "followUp" (default for P2P; wakes idle agent or delivers after current turn), "steer" (high-priority; wakes idle agent or delivers after current turn), "inbox" (default for broadcast "*"; silent, does not trigger a turn).',
 			}),
 		),
 		replyTo: Type.Optional(
@@ -390,7 +441,6 @@ export function registerMeshTools(pi: ExtensionAPI, selfId: AgentId, coordinator
 				for (const m of unreadForSelf) {
 					lines.push(`- [${m.id}] from ${m.from}: ${m.content.replace(/\s+/g, " ").slice(0, 200)}`);
 				}
-				coordinator.hub.markInboxRead(selfId);
 			}
 
 			if (selfId === MAIN_AGENT_ID) {

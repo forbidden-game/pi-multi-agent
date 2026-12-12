@@ -460,10 +460,12 @@ describe("e2e SDK integration", { skip: !piDistPath ? "pi release not installed 
 			assert.ok(renderedCustomMail.some((t) => t.includes("progress-2")), "progress-2 should render during Run 1");
 			assert.ok(renderedCustomMail.some((t) => t.includes("done-907454c")), "followUp should render during Run 1");
 
-			// Turn 3 (right after agent_wait's turn_end flush) must already see progress-1 and progress-2.
-			assert.ok(mainRequestTexts.length >= 3);
+			// Turn 3 (right after agent_wait's turn_end flush) must already see progress-1, progress-2,
+			// AND done-907454c together — with no extra ghost followUp turn after Turn 3!
+			assert.equal(mainRequestTexts.length, 3, "Turn 3 should absorb inbox + followUp without extra replay turns");
 			assert.ok(mainRequestTexts[2]!.some((t) => t.includes("progress-1")));
 			assert.ok(mainRequestTexts[2]!.some((t) => t.includes("progress-2")));
+			assert.ok(mainRequestTexts[2]!.some((t) => t.includes("done-907454c")));
 
 			// 2) Run 2: user sends an unrelated follow-up prompt. No stale inbox mail may dump after it.
 			const renderedBeforeRun2 = renderedCustomMail.length;
@@ -704,6 +706,838 @@ describe("e2e SDK integration", { skip: !piDistPath ? "pi release not installed 
 			const workerLog = fs.readFileSync(workerLogPath, "utf8");
 			assert.match(workerLog, /idle-sync/);
 			assert.match(workerLog, /mid-run-sync/);
+
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+			session = undefined;
+		} finally {
+			ModelRuntime.prototype.streamSimple = originalStreamSimple;
+			ModelRuntime.prototype.hasConfiguredAuth = originalHasConfiguredAuth;
+			if (session) {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => {});
+				session.dispose();
+			}
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("delivers mid-run followUp mail on the next turn without run-end ghost replays, and coalesces late-turn followUps into one continuation while keeping late inbox silent", async () => {
+		const pi = await import(pathToFileURL(piReleasePaths!.codingAgentDist).href);
+		const piAi = await import(pathToFileURL(piReleasePaths!.piAiDist).href);
+		const {
+			createAgentSession,
+			createCodemodeExtension,
+			DefaultResourceLoader,
+			getAgentDir,
+			ModelRuntime,
+			SessionManager,
+			SettingsManager,
+		} = pi;
+
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ma-followup-replay-"));
+		const repoDir = path.join(tmpRoot, "repo");
+		fs.mkdirSync(repoDir, { recursive: true });
+
+		const extEntry = path.resolve(import.meta.dirname, "../src/index.ts");
+		const mockModel = createMockModel();
+		const originalStreamSimple = ModelRuntime.prototype.streamSimple;
+		const originalHasConfiguredAuth = ModelRuntime.prototype.hasConfiguredAuth;
+		ModelRuntime.prototype.hasConfiguredAuth = function (provider: string) {
+			return provider === mockModel.provider || originalHasConfiguredAuth.call(this, provider);
+		};
+
+		let resolveMainWaiting!: () => void;
+		const mainWaiting = new Promise<void>((resolve) => {
+			resolveMainWaiting = resolve;
+		});
+		let resolveLateFollowUpsSent!: () => void;
+		let lateFollowUpsSent = new Promise<void>((resolve) => {
+			resolveLateFollowUpsSent = resolve;
+		});
+		let resolveLateInboxSent!: () => void;
+		let lateInboxSent = new Promise<void>((resolve) => {
+			resolveLateInboxSent = resolve;
+		});
+		let onLateFollowUpMainTurn!: () => void;
+		let onLateInboxMainTurn!: () => void;
+
+		let mainTurn = 0;
+		let membersTurn = 0;
+		let budgetTurn = 0;
+		let notifierTurn = 0;
+		const mainRequestTexts: string[][] = [];
+
+		ModelRuntime.prototype.streamSimple = function (model: any, context: any) {
+			const sys = extractSystemPrompt(context);
+			const agentMatch = sys.match(/Your agent id is "([^"]+)"/);
+			const caller = agentMatch ? agentMatch[1] : "main";
+			const texts = (context?.messages ?? [])
+				.filter((m: any) => m?.role !== "system")
+				.map(extractMessageText);
+
+			if (caller === "main") {
+				mainTurn++;
+				mainRequestTexts.push(texts);
+				if (mainTurn === 1) {
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-sp-m",
+								name: "agent_spawn",
+								arguments: { id: "members", role: "worker", task: "members work" },
+							},
+							{
+								type: "toolCall",
+								id: "tc-sp-b",
+								name: "agent_spawn",
+								arguments: { id: "budget", role: "worker", task: "budget work" },
+							},
+						],
+						"toolUse",
+					);
+				}
+				if (mainTurn === 2) {
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-wait-both",
+								name: "agent_wait",
+								arguments: { agentIds: ["members", "budget"], timeoutMs: 5_000 },
+							},
+						],
+						"toolUse",
+					);
+				}
+				if (mainTurn === 3) {
+					// Simulate main stopping both workers and doing one more wrap-up turn before final summary.
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{ type: "toolCall", id: "tc-stop-m", name: "agent_stop", arguments: { id: "members" } },
+							{ type: "toolCall", id: "tc-stop-b", name: "agent_stop", arguments: { id: "budget" } },
+						],
+						"toolUse",
+					);
+				}
+				if (mainTurn === 4) {
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[{ type: "text", text: "0.6.0 complete" }],
+						"stop",
+					);
+				}
+				if (mainTurn === 5) {
+					// Run 2 Turn 1 (no tool calls): while streaming this response, notifier sends TWO late followUps.
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [{ type: "text", text: "draft summary before late followUps" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+					onLateFollowUpMainTurn();
+					void lateFollowUpsSent.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "stop", message });
+						stream.end();
+					});
+					return stream;
+				}
+				if (mainTurn === 7) {
+					// Run 3 Turn 1 (no tool calls): while streaming, notifier sends a late INBOX only.
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [{ type: "text", text: "summary during late inbox" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+					onLateInboxMainTurn();
+					void lateInboxSent.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "stop", message });
+						stream.end();
+					});
+					return stream;
+				}
+				return createMockAssistantStream(
+					piAi.createAssistantMessageEventStream,
+					model,
+					[{ type: "text", text: `main reply #${mainTurn}` }],
+					"stop",
+				);
+			}
+
+			if (caller === "members") {
+				membersTurn++;
+				if (membersTurn === 1) {
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-m-1",
+								name: "agent_send",
+								arguments: { to: "main", content: "members-confirm-403", delivery: "followUp" },
+							},
+							{
+								type: "toolCall",
+								id: "tc-m-2",
+								name: "agent_send",
+								arguments: { to: "main", content: "members-commit-f3c5", delivery: "followUp" },
+							},
+						],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					void mainWaiting.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "toolUse", message });
+						stream.end();
+					});
+					return stream;
+				}
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "members done" }]);
+			}
+
+			if (caller === "budget") {
+				budgetTurn++;
+				if (budgetTurn === 1) {
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-b-1",
+								name: "agent_send",
+								arguments: { to: "main", content: "budget-commit-b09a", delivery: "followUp" },
+							},
+						],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					void mainWaiting.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "toolUse", message });
+						stream.end();
+					});
+					return stream;
+				}
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "budget done" }]);
+			}
+
+			if (caller === "notifier") {
+				notifierTurn++;
+				if (notifierTurn === 1) {
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-late-1",
+								name: "agent_send",
+								arguments: { to: "main", content: "late-followup-1", delivery: "followUp" },
+							},
+							{
+								type: "toolCall",
+								id: "tc-late-2",
+								name: "agent_send",
+								arguments: { to: "main", content: "late-followup-2", delivery: "followUp" },
+							},
+						],
+						"toolUse",
+					);
+				}
+				if (notifierTurn === 2) {
+					resolveLateFollowUpsSent();
+					return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "sent late followUps" }]);
+				}
+				if (notifierTurn === 3) {
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-late-inbox",
+								name: "agent_send",
+								arguments: { to: "main", content: "late-inbox-fyi", delivery: "inbox" },
+							},
+						],
+						"toolUse",
+					);
+				}
+				resolveLateInboxSent();
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "sent late inbox" }]);
+			}
+
+			throw new Error(`Unexpected mock caller: ${caller}`);
+		};
+
+		let session: any;
+		try {
+			const settingsManager = SettingsManager.inMemory({ codemode: { mode: "only" }, cacheWarming: "off" });
+			const resourceLoader = new DefaultResourceLoader({
+				cwd: repoDir,
+				agentDir: getAgentDir(),
+				settingsManager,
+				noExtensions: true,
+				noThemes: true,
+				noPromptTemplates: true,
+				noSkills: true,
+				additionalExtensionPaths: [extEntry],
+				extensionFactories: [createCodemodeExtension({ mode: "only" })],
+			});
+			await resourceLoader.reload();
+
+			const created = await createAgentSession({
+				cwd: repoDir,
+				agentDir: getAgentDir(),
+				model: mockModel,
+				resourceLoader,
+				settingsManager,
+				sessionManager: SessionManager.create(repoDir, path.join(tmpRoot, "sessions")),
+			});
+			session = created.session;
+			await session.bindExtensions({});
+
+			const renderedCustomMail: string[] = [];
+			session.subscribe((event: any) => {
+				if (event.type === "tool_execution_start" && event.toolName === "agent_wait") {
+					resolveMainWaiting();
+				}
+				if (event.type === "message_start" && event.message?.role === "custom" && event.message?.customType === "multiagent:mail") {
+					renderedCustomMail.push(extractMessageText(event.message));
+				}
+			});
+
+			// 1) Run 1: three followUps arrive mid-run while main works; Turn 3 sees all three immediately,
+			//    stops both workers, Turn 4 summarizes, and the run settles cleanly with ZERO ghost replays.
+			await session.prompt("ship 0.6.0");
+			assert.equal(mainTurn, 4, "no ghost followUp replay turns should fire after main's final summary");
+			const turn3Texts = mainRequestTexts[2]!;
+			assert.ok(turn3Texts.some((t) => t.includes("members-confirm-403")));
+			assert.ok(turn3Texts.some((t) => t.includes("members-commit-f3c5")));
+			assert.ok(turn3Texts.some((t) => t.includes("budget-commit-b09a")));
+
+			// Spawn an idle notifier worker for late-turn boundary tests.
+			const toolCtx = session.extensionRunner.createToolContext("e2e-late", undefined);
+			const spawnTool = session.getToolDefinition("agent_spawn");
+			const sendTool = session.getToolDefinition("agent_send");
+			const waitTool = session.getToolDefinition("agent_wait");
+			await spawnTool.execute("sp-noti", { id: "notifier", role: "worker" }, undefined, undefined, toolCtx);
+
+			onLateFollowUpMainTurn = () => {
+				void sendTool.execute(
+					"wake-noti-1",
+					{ to: "notifier", content: "send two late followUps", delivery: "followUp" },
+					undefined,
+					undefined,
+					toolCtx,
+				);
+			};
+			onLateInboxMainTurn = () => {
+				void sendTool.execute(
+					"wake-noti-2",
+					{ to: "notifier", content: "send late inbox only", delivery: "followUp" },
+					undefined,
+					undefined,
+					toolCtx,
+				);
+			};
+
+			// 2) Run 2: two followUps arrive during main's final text-only turn -> turn_end coalesces both
+			//    into ONE single continuation turn (Turn 6), not two separate one-at-a-time replies!
+			await session.prompt("final turn with late followUps");
+			await waitTool.execute("wait-noti-1", { agentIds: ["notifier"], timeoutMs: 5_000 }, undefined, undefined, toolCtx);
+			assert.equal(mainTurn, 6, "two late followUps must coalesce into a single continuation turn");
+			const turn6Texts = mainRequestTexts[5]!;
+			assert.ok(turn6Texts.some((t) => t.includes("late-followup-1")));
+			assert.ok(turn6Texts.some((t) => t.includes("late-followup-2")));
+
+			// 3) Run 3: a pure inbox arrives during main's final text-only turn -> flushed & rendered
+			//    immediately at turn_end, but MUST NOT trigger a continuation turn!
+			const renderedBeforeRun3 = renderedCustomMail.length;
+			await session.prompt("final turn with late inbox");
+			await waitTool.execute("wait-noti-2", { agentIds: ["notifier"], timeoutMs: 5_000 }, undefined, undefined, toolCtx);
+			assert.equal(mainTurn, 7, "late inbox mail must not trigger an extra continuation turn");
+			assert.ok(
+				renderedCustomMail.slice(renderedBeforeRun3).some((t) => t.includes("late-inbox-fyi")),
+				"late inbox card should still render at turn_end",
+			);
+
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+			session = undefined;
+		} finally {
+			ModelRuntime.prototype.streamSimple = originalStreamSimple;
+			ModelRuntime.prototype.hasConfiguredAuth = originalHasConfiguredAuth;
+			if (session) {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => {});
+				session.dispose();
+			}
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("delivers peer-to-peer followUps mid-run to subagents without zombie re-wakes", async () => {
+		const pi = await import(pathToFileURL(piReleasePaths!.codingAgentDist).href);
+		const piAi = await import(pathToFileURL(piReleasePaths!.piAiDist).href);
+		const {
+			createAgentSession,
+			createCodemodeExtension,
+			DefaultResourceLoader,
+			getAgentDir,
+			ModelRuntime,
+			SessionManager,
+			SettingsManager,
+		} = pi;
+
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ma-p2p-midrun-"));
+		const repoDir = path.join(tmpRoot, "repo");
+		fs.mkdirSync(repoDir, { recursive: true });
+
+		const extEntry = path.resolve(import.meta.dirname, "../src/index.ts");
+		const mockModel = createMockModel();
+		const originalStreamSimple = ModelRuntime.prototype.streamSimple;
+		const originalHasConfiguredAuth = ModelRuntime.prototype.hasConfiguredAuth;
+		ModelRuntime.prototype.hasConfiguredAuth = function (provider: string) {
+			return provider === mockModel.provider || originalHasConfiguredAuth.call(this, provider);
+		};
+
+		let resolveAStarted!: () => void;
+		const aStarted = new Promise<void>((resolve) => {
+			resolveAStarted = resolve;
+		});
+		let resolveBAsked!: () => void;
+		const bAsked = new Promise<void>((resolve) => {
+			resolveBAsked = resolve;
+		});
+
+		let aTurn = 0;
+		let bTurn = 0;
+		const aRequestTexts: string[][] = [];
+		const bRequestTexts: string[][] = [];
+
+		ModelRuntime.prototype.streamSimple = function (model: any, context: any) {
+			const sys = extractSystemPrompt(context);
+			const agentMatch = sys.match(/Your agent id is "([^"]+)"/);
+			const caller = agentMatch ? agentMatch[1] : "main";
+			const texts = (context?.messages ?? [])
+				.filter((m: any) => m?.role !== "system")
+				.map(extractMessageText);
+
+			if (caller === "worker-a") {
+				aTurn++;
+				aRequestTexts.push(texts);
+				if (aTurn === 1) {
+					// Signal worker-b to send a followUp while worker-a is mid-run in Turn 1.
+					resolveAStarted();
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "tc-a-list", name: "agent_list", arguments: {} }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					void bAsked.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "toolUse", message });
+						stream.end();
+					});
+					return stream;
+				}
+				if (aTurn === 2) {
+					// Turn 2 must already see worker-b's question and answer once without later replay.
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: "tc-a-reply",
+								name: "agent_send",
+								arguments: { to: "worker-b", content: "yes-use-books-paused", delivery: "followUp" },
+							},
+						],
+						"toolUse",
+					);
+				}
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "worker-a done" }]);
+			}
+
+			if (caller === "worker-b") {
+				bTurn++;
+				bRequestTexts.push(texts);
+				if (bTurn === 1) {
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-b-ask",
+								name: "agent_send",
+								arguments: { to: "worker-a", content: "do-we-add-books-paused?", delivery: "followUp" },
+							},
+						],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					void aStarted.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "toolUse", message });
+						stream.end();
+					});
+					return stream;
+				}
+				if (bTurn === 2) {
+					resolveBAsked();
+					return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "worker-b waiting" }]);
+				}
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "worker-b got answer" }]);
+			}
+
+			return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "ok" }]);
+		};
+
+		let session: any;
+		try {
+			const settingsManager = SettingsManager.inMemory({ codemode: { mode: "only" }, cacheWarming: "off" });
+			const resourceLoader = new DefaultResourceLoader({
+				cwd: repoDir,
+				agentDir: getAgentDir(),
+				settingsManager,
+				noExtensions: true,
+				noThemes: true,
+				noPromptTemplates: true,
+				noSkills: true,
+				additionalExtensionPaths: [extEntry],
+				extensionFactories: [createCodemodeExtension({ mode: "only" })],
+			});
+			await resourceLoader.reload();
+
+			const created = await createAgentSession({
+				cwd: repoDir,
+				agentDir: getAgentDir(),
+				model: mockModel,
+				resourceLoader,
+				settingsManager,
+				sessionManager: SessionManager.create(repoDir, path.join(tmpRoot, "sessions")),
+			});
+			session = created.session;
+			await session.bindExtensions({});
+
+			const toolCtx = session.extensionRunner.createToolContext("e2e-p2p", undefined);
+			const spawnTool = session.getToolDefinition("agent_spawn");
+			const waitTool = session.getToolDefinition("agent_wait");
+
+			await spawnTool.execute("sp-a", { id: "worker-a", role: "worker", task: "do task A" }, undefined, undefined, toolCtx);
+			await spawnTool.execute("sp-b", { id: "worker-b", role: "worker", task: "ask worker-a" }, undefined, undefined, toolCtx);
+			await waitTool.execute("w-ab", { agentIds: ["worker-a", "worker-b"], timeoutMs: 5_000 }, undefined, undefined, toolCtx);
+
+			// worker-a sees worker-b's question immediately on Turn 2 and finishes in 3 turns (no ghost replay turn 4).
+			assert.equal(aTurn, 3, "worker-a must not replay worker-b's question after finishing");
+			assert.ok(aRequestTexts[1]!.some((t) => t.includes("do-we-add-books-paused?")));
+
+			// worker-b receives worker-a's answer once (no duplicate zombie re-wake).
+			assert.equal(bTurn, 3, "worker-b should only process the answer once");
+			assert.ok(bRequestTexts[2]!.some((t) => t.includes("yes-use-books-paused")));
+
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+			session = undefined;
+		} finally {
+			ModelRuntime.prototype.streamSimple = originalStreamSimple;
+			ModelRuntime.prototype.hasConfiguredAuth = originalHasConfiguredAuth;
+			if (session) {
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => {});
+				session.dispose();
+			}
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("activates wake hops when mid-run buffered followUps reach context so the auto-hop storm guard still trips", async () => {
+		const pi = await import(pathToFileURL(piReleasePaths!.codingAgentDist).href);
+		const piAi = await import(pathToFileURL(piReleasePaths!.piAiDist).href);
+		const {
+			createAgentSession,
+			createCodemodeExtension,
+			DefaultResourceLoader,
+			getAgentDir,
+			ModelRuntime,
+			SessionManager,
+			SettingsManager,
+		} = pi;
+
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ma-hop-midrun-"));
+		const repoDir = path.join(tmpRoot, "repo");
+		fs.mkdirSync(repoDir, { recursive: true });
+
+		const extEntry = path.resolve(import.meta.dirname, "../src/index.ts");
+		const mockModel = createMockModel();
+		const originalStreamSimple = ModelRuntime.prototype.streamSimple;
+		const originalHasConfiguredAuth = ModelRuntime.prototype.hasConfiguredAuth;
+		ModelRuntime.prototype.hasConfiguredAuth = function (provider: string) {
+			return provider === mockModel.provider || originalHasConfiguredAuth.call(this, provider);
+		};
+
+		let resolvePongStarted!: () => void;
+		const pongStarted = new Promise<void>((resolve) => {
+			resolvePongStarted = resolve;
+		});
+		let resolveFirstPingSent!: () => void;
+		const firstPingSent = new Promise<void>((resolve) => {
+			resolveFirstPingSent = resolve;
+		});
+
+		let pingSentCount = 0;
+		let pongSentCount = 0;
+		let pongFirstTurn = true;
+		let downgradeObserved = false;
+
+		ModelRuntime.prototype.streamSimple = function (model: any, context: any) {
+			const sys = extractSystemPrompt(context);
+			const agentMatch = sys.match(/Your agent id is "([^"]+)"/);
+			const caller = agentMatch ? agentMatch[1] : "main";
+			const nonSystem = (context?.messages ?? []).filter((m: any) => m?.role !== "system");
+			const lastMsg = nonSystem.at(-1);
+			const lastText = extractMessageText(lastMsg);
+
+			if (lastText.includes("downgraded to inbox")) {
+				downgradeObserved = true;
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "stopped by guard" }]);
+			}
+
+			if (caller === "pong" && pongFirstTurn) {
+				pongFirstTurn = false;
+				resolvePongStarted();
+				const stream = piAi.createAssistantMessageEventStream();
+				const message = {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "tc-pong-init", name: "agent_list", arguments: {} }],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 15,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				};
+				// Wait for ping's hop-1 followUp to arrive while pong is actively streaming Turn 1.
+				void firstPingSent.then(() => {
+					stream.push({ type: "start", partial: { ...message, content: [] } });
+					stream.push({ type: "done", reason: "toolUse", message });
+					stream.end();
+				});
+				return stream;
+			}
+
+			if (caller === "ping") {
+				if (lastMsg?.role === "toolResult") {
+					if (pingSentCount === 1) resolveFirstPingSent();
+					return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "ping sent" }]);
+				}
+				if (pingSentCount === 0) {
+					pingSentCount++;
+					const stream = piAi.createAssistantMessageEventStream();
+					const message = {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: "tc-ping-1",
+								name: "agent_send",
+								arguments: { to: "pong", content: "ping-1", delivery: "followUp" },
+							},
+						],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 5,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 15,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					void pongStarted.then(() => {
+						stream.push({ type: "start", partial: { ...message, content: [] } });
+						stream.push({ type: "done", reason: "toolUse", message });
+						stream.end();
+					});
+					return stream;
+				}
+				if (pingSentCount < 5) {
+					pingSentCount++;
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: `tc-ping-${pingSentCount}`,
+								name: "agent_send",
+								arguments: { to: "pong", content: `ping-${pingSentCount}`, delivery: "followUp" },
+							},
+						],
+						"toolUse",
+					);
+				}
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "ping cap" }]);
+			}
+
+			if (caller === "pong") {
+				if (lastMsg?.role === "toolResult" && !lastText.includes("Active subagents:")) {
+					return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "pong sent" }]);
+				}
+				if (pongSentCount < 5) {
+					pongSentCount++;
+					return createMockAssistantStream(
+						piAi.createAssistantMessageEventStream,
+						model,
+						[
+							{
+								type: "toolCall",
+								id: `tc-pong-${pongSentCount}`,
+								name: "agent_send",
+								arguments: { to: "ping", content: `pong-${pongSentCount}`, delivery: "followUp" },
+							},
+						],
+						"toolUse",
+					);
+				}
+				return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "pong cap" }]);
+			}
+
+			return createMockAssistantStream(piAi.createAssistantMessageEventStream, model, [{ type: "text", text: "ok" }]);
+		};
+
+		let session: any;
+		try {
+			const settingsManager = SettingsManager.inMemory({ codemode: { mode: "only" }, cacheWarming: "off" });
+			const resourceLoader = new DefaultResourceLoader({
+				cwd: repoDir,
+				agentDir: getAgentDir(),
+				settingsManager,
+				noExtensions: true,
+				noThemes: true,
+				noPromptTemplates: true,
+				noSkills: true,
+				additionalExtensionPaths: [extEntry],
+				extensionFactories: [createCodemodeExtension({ mode: "only" })],
+			});
+			await resourceLoader.reload();
+
+			const created = await createAgentSession({
+				cwd: repoDir,
+				agentDir: getAgentDir(),
+				model: mockModel,
+				resourceLoader,
+				settingsManager,
+				sessionManager: SessionManager.create(repoDir, path.join(tmpRoot, "sessions")),
+			});
+			session = created.session;
+			await session.bindExtensions({});
+
+			const toolCtx = session.extensionRunner.createToolContext("e2e-hop-midrun", undefined);
+			const spawnTool = session.getToolDefinition("agent_spawn");
+			const waitTool = session.getToolDefinition("agent_wait");
+
+			await spawnTool.execute("sp-pong", { id: "pong", role: "worker", task: "stay busy first" }, undefined, undefined, toolCtx);
+			await spawnTool.execute("sp-ping", { id: "ping", role: "worker", task: "start ping pong" }, undefined, undefined, toolCtx);
+			await waitTool.execute("w-pp", { agentIds: ["ping", "pong"], timeoutMs: 5_000 }, undefined, undefined, toolCtx);
+
+			assert.equal(downgradeObserved, true, "auto-hop limit must trip at hop 7 even when hop 1 arrived mid-run");
+			assert.equal(pingSentCount + pongSentCount, 7, "exactly 6 auto-wakes + 1 downgraded send");
 
 			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 			session.dispose();

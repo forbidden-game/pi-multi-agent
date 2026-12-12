@@ -12,6 +12,10 @@ export class WakeTracker {
 	private processed = new WeakMap<MailEnvelope, AutoWake>();
 	private readonly pending = new Map<string, { envelope: MailEnvelope; wake?: AutoWake }>();
 
+	get hasPending(): boolean {
+		return this.pending.size > 0;
+	}
+
 	next(replyTo?: MailEnvelope): AutoWake {
 		// Only a wake actually processed by this recipient can be an explicit parent.
 		const parent = (replyTo && this.processed.get(replyTo)) ?? this.current;

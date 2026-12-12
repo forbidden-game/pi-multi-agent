@@ -95,6 +95,8 @@ function createAgentAutocompleteProvider(
 export default function multiAgentExtension(pi: ExtensionAPI): void {
 	let currentCtx: ExtensionContext | undefined;
 	let lastMainTopologySig = "";
+	let mainInActiveRun = false;
+	let mainInBeforeSettle = false;
 
 	const worktreeManager = new WorktreeManager({
 		baseDir: path.join(getAgentDir(), "worktrees"),
@@ -161,12 +163,20 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			const { message, options } = buildMailDeliveryPayload(envelope, effectiveDelivery, triggerTurn);
+			const isRecipientStreaming = mainInActiveRun && !(currentCtx?.isIdle() ?? true);
+			const { message, options } = buildMailDeliveryPayload(envelope, effectiveDelivery, triggerTurn, {
+				isRecipientStreaming,
+				isRecipientBeforeSettle: mainInBeforeSettle,
+			});
 
-			// Strict interruption rule for main:
-			// - followUp / steer => triggers main turn (or queues into the active run)
-			// - inbox => appends card + unread badge without starting a turn (immediately when idle,
-			//   or at turn_end when streaming)
+			// Delivery rule for main:
+			// - idle + followUp/steer => starts a run immediately
+			// - streaming + followUp/steer => buffered and flushed together at turn_end (with
+			//   boundary continuation if the turn was ending), avoiding run-end replay storms
+			// - inbox => appends card + unread badge without starting or extending a run
+			if (!isRecipientStreaming && options.triggerTurn) {
+				mainInActiveRun = true;
+			}
 			pi.sendMessage(message, options);
 			return "queued";
 		},
@@ -178,12 +188,18 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 
 	registerMailRenderer(pi);
 	registerDirectReplyRenderer(pi);
-	registerMeshTools(pi, MAIN_AGENT_ID, coordinator);
+	registerMeshTools(pi, MAIN_AGENT_ID, coordinator, {
+		onBeforeSettleState: (inBeforeSettle) => {
+			mainInBeforeSettle = inBeforeSettle;
+		},
+	});
 	registerOrchestratorTools(pi, coordinator);
 
 	pi.on("session_start", async (_event, ctx) => {
 		currentCtx = ctx;
 		lastMainTopologySig = "";
+		mainInActiveRun = false;
+		mainInBeforeSettle = false;
 		coordinator.bindHostSession(ctx);
 
 		hub.registerMain(
@@ -222,10 +238,14 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_start", () => {
+		mainInActiveRun = true;
+		mainInBeforeSettle = false;
 		hub.updateStatus(MAIN_AGENT_ID, "running");
 	});
 
 	pi.on("agent_settled", () => {
+		mainInActiveRun = false;
+		mainInBeforeSettle = false;
 		hub.updateStatus(MAIN_AGENT_ID, "idle");
 	});
 
@@ -243,6 +263,8 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("before_agent_start", () => {
+		mainInActiveRun = true;
+		mainInBeforeSettle = false;
 		const activeSubs = hub.getActiveSubagentIds();
 		if (activeSubs.length === 0) return undefined;
 		const sig = buildTopologySignature(MAIN_AGENT_ID, hub);
@@ -310,6 +332,8 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async () => {
 		ui.detach();
 		await hub.shutdownAll();
+		mainInActiveRun = false;
+		mainInBeforeSettle = false;
 		currentCtx = undefined;
 	});
 

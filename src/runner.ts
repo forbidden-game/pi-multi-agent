@@ -238,7 +238,10 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 				]),
 			];
 
-			const workerExtension = this.createWorkerExtension(id);
+			let childInBeforeSettle = false;
+			const workerExtension = this.createWorkerExtension(id, (inBeforeSettle) => {
+				childInBeforeSettle = inBeforeSettle;
+			});
 			const roleBanner = [
 				`Your agent id is "${id}" (role: ${profile.role}).`,
 				worktree
@@ -323,10 +326,13 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 
 			const handle: AgentHandle = {
 				deliverMail: async (envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean) => {
-					const { message, options } = buildMailDeliveryPayload(envelope, effectiveDelivery, triggerTurn);
+					const { message, options } = buildMailDeliveryPayload(envelope, effectiveDelivery, triggerTurn, {
+						isRecipientStreaming: childSession.isStreaming,
+						isRecipientBeforeSettle: childInBeforeSettle,
+					});
 
 					// Keep P2P messaging non-blocking:
-					// - Passive inbox writes and queueing into a busy session resolve immediately.
+					// - Passive inbox writes and buffering into an active run resolve immediately.
 					// - Waking an idle session launches the turn in the background.
 					if (!options.triggerTurn || childSession.isStreaming) {
 						await childSession.sendCustomMessage(message, options);
@@ -458,9 +464,12 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 		});
 	}
 
-	private createWorkerExtension(agentId: AgentId): ExtensionFactory {
+	private createWorkerExtension(
+		agentId: AgentId,
+		onBeforeSettleState?: (inBeforeSettle: boolean) => void,
+	): ExtensionFactory {
 		return (childPi: ExtensionAPI) => {
-			registerMeshTools(childPi, agentId, this);
+			registerMeshTools(childPi, agentId, this, { onBeforeSettleState });
 
 			let lastTopologySig = "";
 			childPi.on("before_agent_start", () => {

@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MultiAgentHub, normalizeAgentId } from "../src/hub.ts";
-import { buildMailDeliveryPayload, MAIL_CUSTOM_TYPE } from "../src/mail.ts";
+import { buildMailDeliveryPayload, hasPendingWakeMailInBoundary, MAIL_CUSTOM_TYPE } from "../src/mail.ts";
 import { type AgentHandle, type DeliveryMode, MAIN_AGENT_ID, type MailEnvelope } from "../src/types.ts";
 
 interface MockHandleRecord {
@@ -412,5 +412,114 @@ describe("MultiAgentHub", () => {
 			true,
 		);
 		assert.deepEqual(steer.options, { deliverAs: "steer", triggerTurn: true });
+
+		// While the recipient is actively streaming, waking mail uses { triggerTurn: false }
+		// so Pi flushes all arrived mail together at turn_end instead of trapping them in
+		// the run-end followUp queue.
+		const streamingFollowUp = buildMailDeliveryPayload(
+			{ ...baseEnvelope, delivery: "followUp", effectiveDelivery: "followUp" },
+			"followUp",
+			true,
+			{ isRecipientStreaming: true },
+		);
+		assert.deepEqual(streamingFollowUp.options, { triggerTurn: false });
+
+		const streamingSteer = buildMailDeliveryPayload(
+			{ ...baseEnvelope, delivery: "steer", effectiveDelivery: "steer" },
+			"steer",
+			true,
+			{ isRecipientStreaming: true },
+		);
+		assert.deepEqual(streamingSteer.options, { triggerTurn: false });
+
+		// During the post-handler tail of agent_before_settle, waking mail falls back to
+		// Pi's native queue so hasQueuedMessages() guarantees continuation.
+		const beforeSettleFollowUp = buildMailDeliveryPayload(
+			{ ...baseEnvelope, delivery: "followUp", effectiveDelivery: "followUp" },
+			"followUp",
+			true,
+			{ isRecipientStreaming: true, isRecipientBeforeSettle: true },
+		);
+		assert.deepEqual(beforeSettleFollowUp.options, { deliverAs: "followUp", triggerTurn: true });
+
+		// Inbox remains silent even during agent_before_settle.
+		const beforeSettleInbox = buildMailDeliveryPayload(baseEnvelope, "inbox", false, {
+			isRecipientStreaming: true,
+			isRecipientBeforeSettle: true,
+		});
+		assert.deepEqual(beforeSettleInbox.options, { triggerTurn: false });
+	});
+
+	it("detects unread waking mail in boundary previews without looping on already-answered mail", () => {
+		const unreadWakes = new Set(["m-wake-1"]);
+		const isUnreadWake = (id: string) => unreadWakes.has(id);
+		const mailMsg = (id: string) => ({
+			role: "custom",
+			customType: MAIL_CUSTOM_TYPE,
+			details: { envelopeId: id },
+		});
+
+		// Pending waking mail triggers continuation when boundary allows it.
+		assert.equal(
+			hasPendingWakeMailInBoundary(
+				{ canContinue: true, contextMessages: [{ role: "assistant" }], pendingMessages: [mailMsg("m-wake-1")] },
+				isUnreadWake,
+			),
+			true,
+		);
+
+		// Pending inbox mail alone does NOT trigger continuation.
+		assert.equal(
+			hasPendingWakeMailInBoundary(
+				{ canContinue: true, contextMessages: [{ role: "assistant" }], pendingMessages: [mailMsg("m-inbox-1")] },
+				isUnreadWake,
+			),
+			false,
+		);
+
+		// Already-flushed unread waking mail after the last assistant message triggers continuation.
+		assert.equal(
+			hasPendingWakeMailInBoundary(
+				{ canContinue: true, contextMessages: [{ role: "assistant" }, mailMsg("m-wake-1")], pendingMessages: [] },
+				isUnreadWake,
+			),
+			true,
+		);
+
+		// Waking mail BEFORE the last assistant message never re-triggers continuation.
+		assert.equal(
+			hasPendingWakeMailInBoundary(
+				{ canContinue: true, contextMessages: [mailMsg("m-wake-1"), { role: "assistant" }], pendingMessages: [] },
+				isUnreadWake,
+			),
+			false,
+		);
+
+		// Never request continuation when Pi says the boundary cannot continue.
+		assert.equal(
+			hasPendingWakeMailInBoundary(
+				{ canContinue: false, contextMessages: [], pendingMessages: [mailMsg("m-wake-1")] },
+				isUnreadWake,
+			),
+			false,
+		);
+	});
+
+	it("rolls back unread and unread-wake tracking when deliverMail throws", async () => {
+		const hub = new MultiAgentHub();
+		const failing = createMockHandle();
+		failing.handle.deliverMail = async () => {
+			throw new Error("boom");
+		};
+		hub.registerMain({ cwd: "/repo" }, createMockHandle().handle);
+		hub.registerAgent({ id: "w", role: "worker", cwd: "/repo", handle: failing.handle });
+
+		await assert.rejects(
+			hub.sendMail({ from: MAIN_AGENT_ID, to: "w", content: "hi", delivery: "followUp" }),
+			/boom/,
+		);
+		assert.equal(hub.hasUnreadMail("w"), false);
+		assert.equal(hub.hasPendingWakes("w"), false);
+		assert.equal(hub.getSnapshot("w")?.unreadCount, 0);
 	});
 });
