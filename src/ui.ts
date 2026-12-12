@@ -18,6 +18,7 @@ import {
 	isBusyStatus,
 	MAIN_AGENT_ID,
 	type MailMessageDetails,
+	type WorktreeInfo,
 } from "./types.ts";
 
 const STATUS_KEY = "multi-agent";
@@ -317,8 +318,8 @@ type DashboardAction =
 	| { type: "send"; agentId: AgentId; steer?: boolean }
 	| { type: "abort"; agentId: AgentId }
 	| { type: "stop"; agentId: AgentId }
-	| { type: "merge"; agentId: AgentId }
-	| { type: "clean"; agentId: AgentId }
+	| { type: "merge"; agentId: AgentId; worktree: WorktreeInfo }
+	| { type: "clean"; agentId: AgentId; worktree: WorktreeInfo }
 	| { type: "refresh" };
 
 class AgentsDashboardOverlay implements Component {
@@ -430,9 +431,9 @@ class AgentsDashboardOverlay implements Component {
 			if (!entry) return;
 			const cleanId = entry.agentId.replace(/ \(prev\)$/, "");
 			if (data === "m") {
-				this.closeWith({ type: "merge", agentId: cleanId });
+				this.closeWith({ type: "merge", agentId: cleanId, worktree: entry.worktree });
 			} else if (data === "c") {
-				this.closeWith({ type: "clean", agentId: cleanId });
+				this.closeWith({ type: "clean", agentId: cleanId, worktree: entry.worktree });
 			}
 			return;
 		}
@@ -688,31 +689,23 @@ export async function openAgentsDashboard(
 		}
 
 		if (action.type === "merge") {
-			const snap = coordinator.hub.getSnapshot(action.agentId);
-			if (!snap?.worktree) {
-				ctx.ui.notify(`No worktree found for ${action.agentId}`, "warning");
-				continue;
-			}
-			const mergeRes = await coordinator.worktreeManager.mergeWorktree(snap.worktree, ctx.cwd);
+			const mergeRes = await coordinator.worktreeManager.mergeWorktree(action.worktree, ctx.cwd);
 			ctx.ui.notify(mergeRes.message, mergeRes.ok ? "info" : "error");
 			await coordinator.refreshWorktreeStatus(action.agentId);
 			continue;
 		}
 
 		if (action.type === "clean") {
-			const snap = coordinator.hub.getSnapshot(action.agentId);
-			if (!snap?.worktree) {
-				ctx.ui.notify(`No worktree found for ${action.agentId}`, "warning");
-				continue;
-			}
 			const ok = await ctx.ui.confirm(
-				`Force remove worktree ${snap.worktree.branch}?`,
-				`This deletes ${snap.worktree.path} and branch ${snap.worktree.branch} even if dirty or unmerged.`,
+				`Force remove worktree ${action.worktree.branch}?`,
+				`This deletes ${action.worktree.path} and branch ${action.worktree.branch} even if dirty or unmerged.`,
 			);
 			if (ok) {
-				const cleanRes = await coordinator.worktreeManager.cleanupWorktree(snap.worktree, { force: true });
+				const cleanRes = await coordinator.worktreeManager.cleanupWorktree(action.worktree, { force: true });
+				action.worktree.removed = cleanRes.removed;
+				action.worktree.preserved = cleanRes.preserved;
 				coordinator.hub.updateWorktree(action.agentId, { removed: cleanRes.removed, preserved: cleanRes.preserved });
-				ctx.ui.notify(`Worktree ${snap.worktree.branch}: ${cleanRes.reason}`, "info");
+				ctx.ui.notify(`Worktree ${action.worktree.branch}: ${cleanRes.reason}`, "info");
 			}
 			continue;
 		}

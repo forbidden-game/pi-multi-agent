@@ -117,6 +117,42 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	const coordinator = new MultiAgentCoordinator(pi, hub, worktreeManager);
 	const ui = new AgentUiController(coordinator);
 
+	const mainHandle = {
+		deliverMail: async (envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean) => {
+			const details: MailMessageDetails = {
+				envelopeId: envelope.id,
+				from: envelope.from,
+				to: envelope.to,
+				broadcast: envelope.broadcast,
+				delivery: envelope.delivery,
+				effectiveDelivery,
+				replyTo: envelope.replyTo,
+				timestamp: envelope.timestamp,
+				downgradedReason: envelope.downgradedReason,
+			};
+
+			// Strict interruption rule for main:
+			// - followUp / steer => triggers main turn
+			// - inbox => card + unread badge only, never interrupts typing
+			pi.sendMessage(
+				{
+					customType: MAIL_CUSTOM_TYPE,
+					content: formatMailForPrompt(envelope),
+					display: true,
+					details,
+				},
+				{
+					deliverAs: effectiveDelivery === "inbox" ? "nextTurn" : effectiveDelivery,
+					triggerTurn,
+				},
+			);
+		},
+		abort: async () => {
+			currentCtx?.abort();
+		},
+		dispose: async () => {},
+	};
+
 	registerMailRenderer(pi);
 	registerMeshTools(pi, MAIN_AGENT_ID, coordinator);
 	registerOrchestratorTools(pi, coordinator);
@@ -133,41 +169,7 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 				thinkingLevel: ctx.thinkingLevel,
 				sessionFile: ctx.sessionManager.getSessionFile(),
 			},
-			{
-				deliverMail: async (envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean) => {
-					const details: MailMessageDetails = {
-						envelopeId: envelope.id,
-						from: envelope.from,
-						to: envelope.to,
-						broadcast: envelope.broadcast,
-						delivery: envelope.delivery,
-						effectiveDelivery,
-						replyTo: envelope.replyTo,
-						timestamp: envelope.timestamp,
-						downgradedReason: envelope.downgradedReason,
-					};
-
-					// Strict interruption rule for main:
-					// - followUp / steer => triggers main turn
-					// - inbox => card + unread badge only, never interrupts typing
-					pi.sendMessage(
-						{
-							customType: MAIL_CUSTOM_TYPE,
-							content: formatMailForPrompt(envelope),
-							display: true,
-							details,
-						},
-						{
-							deliverAs: effectiveDelivery === "inbox" ? "nextTurn" : effectiveDelivery,
-							triggerTurn,
-						},
-					);
-				},
-				abort: async () => {
-					currentCtx?.abort();
-				},
-				dispose: async () => {},
-			},
+			mainHandle,
 		);
 
 		hub.startReaper();
@@ -202,6 +204,19 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 
 	pi.on("agent_settled", () => {
 		hub.updateStatus(MAIN_AGENT_ID, "idle");
+	});
+
+	pi.on("model_select", (event) => {
+		if (!currentCtx) return;
+		hub.registerMain(
+			{
+				cwd: currentCtx.cwd,
+				model: `${event.model.provider}/${event.model.id}`,
+				thinkingLevel: currentCtx.thinkingLevel,
+				sessionFile: currentCtx.sessionManager.getSessionFile(),
+			},
+			mainHandle,
+		);
 	});
 
 	pi.on("before_agent_start", () => {
