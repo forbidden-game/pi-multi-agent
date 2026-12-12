@@ -69,6 +69,7 @@ export interface MailEnvelope {
 	/** Actual delivery after anti-storm guard (may downgrade to "inbox"). */
 	effectiveDelivery: DeliveryMode;
 	replyTo?: string;
+	/** Admitted automatic wake depth. Human and silent deliveries have no hop (0). */
 	hopCount: number;
 	timestamp: number;
 	downgradedReason?: string;
@@ -153,7 +154,8 @@ export const DEFAULT_CONFIG: MultiAgentConfig = {
  * Runtime-agnostic handle representing a live agent session (either `main` or a spawned SDK child).
  */
 export interface AgentHandle {
-	deliverMail(envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean): Promise<void>;
+	/** Return "queued" to defer wake activation until the session calls hub.startMail(). */
+	deliverMail(envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean): Promise<void | "queued">;
 	abort(): Promise<void>;
 	dispose(): Promise<void>;
 }

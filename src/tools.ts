@@ -16,6 +16,7 @@ import {
 	type DeliveryMode,
 	MAIN_AGENT_ID,
 	type MailEnvelope,
+	type MailMessageDetails,
 	type PresetConfig,
 	type SendMailResult,
 	type SpawnOptions,
@@ -98,6 +99,13 @@ function truncateToolText(text: string): string {
  * callable under `codemode.mode = "only"` and never occupy QuickJS codemode worker slots.
  */
 export function registerMeshTools(pi: ExtensionAPI, selfId: AgentId, coordinator: CoordinatorAPI): void {
+	// Both main and workers process queued mail here, in the order Pi actually presents it.
+	pi.on("message_start", ({ message }) => {
+		if (message.role !== "custom" || message.customType !== MAIL_CUSTOM_TYPE) return;
+		const details = message.details as MailMessageDetails | undefined;
+		if (details?.envelopeId) coordinator.hub.startMail(selfId, details.envelopeId);
+	});
+
 	const sendParams = Type.Object({
 		to: Type.Union(
 			[
@@ -113,7 +121,9 @@ export function registerMeshTools(pi: ExtensionAPI, selfId: AgentId, coordinator
 					'Delivery mode: "followUp" (default for P2P; wakes idle agent or queues after current turn), "steer" (interrupts after current tool calls), "inbox" (default for broadcast "*"; silent, does not trigger a turn).',
 			}),
 		),
-		replyTo: Type.Optional(Type.String({ description: "Optional envelope id this message replies to." })),
+		replyTo: Type.Optional(
+			Type.String({ description: "Envelope id of the message being answered. Preserves its wake chain across concurrent tasks." }),
+		),
 	});
 
 	pi.registerTool({

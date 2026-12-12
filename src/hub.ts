@@ -23,6 +23,7 @@ import {
 	type WorktreeCleanupResult,
 	type WorktreeInfo,
 } from "./types.ts";
+import { WakeTracker } from "./wake.ts";
 
 export interface RegisterAgentInput {
 	id: AgentId;
@@ -75,7 +76,7 @@ interface InternalAgent {
 	releasedAt?: number;
 	releaseReason?: string;
 	ttlMs: number;
-	autoHopCount: number;
+	wakes: WakeTracker;
 	lastWakeWasHuman: boolean;
 	repliedToHumanInRun: boolean;
 	handle?: AgentHandle;
@@ -190,7 +191,7 @@ export class MultiAgentHub {
 			lastActiveAt: now,
 			idleSince: now,
 			ttlMs: 0,
-			autoHopCount: 0,
+			wakes: new WakeTracker(),
 			lastWakeWasHuman: false,
 			repliedToHumanInRun: false,
 			handle,
@@ -265,7 +266,7 @@ export class MultiAgentHub {
 			createdAt: now,
 			lastActiveAt: now,
 			ttlMs: input.ttlMs ?? this.config.idleTtlMs,
-			autoHopCount: 0,
+			wakes: new WakeTracker(),
 			lastWakeWasHuman: false,
 			repliedToHumanInRun: false,
 			handle: input.handle,
@@ -320,6 +321,7 @@ export class MultiAgentHub {
 			this.hooks.onDirectHumanFallbackReply?.(id, fallbackReplyText);
 		}
 		if (isSettledStatus(status)) {
+			agent.wakes.settle();
 			this.notifyWaiters();
 		}
 	}
@@ -379,13 +381,20 @@ export class MultiAgentHub {
 
 	resetAutoHops(agentId?: AgentId): void {
 		if (agentId) {
-			const agent = this.agents.get(agentId);
-			if (agent) agent.autoHopCount = 0;
+			this.agents.get(agentId)?.wakes.reset();
 			return;
 		}
-		for (const agent of this.agents.values()) {
-			agent.autoHopCount = 0;
-		}
+		for (const agent of this.agents.values()) agent.wakes.reset();
+	}
+
+	/** A queued wake takes effect when the session processes it, not while its previous task is running. */
+	startMail(agentId: AgentId, envelopeId: string): void {
+		const agent = this.agents.get(agentId);
+		if (!agent) return;
+		const envelope = agent.wakes.start(envelopeId);
+		if (!envelope || agentId === MAIN_AGENT_ID) return;
+		agent.lastWakeWasHuman = envelope.fromHuman === true;
+		agent.repliedToHumanInRun = false;
 	}
 
 	async sendMail(input: SendMailInput): Promise<SendMailResult> {
@@ -430,8 +439,6 @@ export class MultiAgentHub {
 		}
 
 		const requestedDelivery: DeliveryMode = input.delivery ?? (broadcast ? "inbox" : "followUp");
-		const hopCount = input.fromHuman ? 0 : sender.autoHopCount + 1;
-
 		const replyParent = input.replyTo ? this.mailLog.find((m) => m.id === input.replyTo) : undefined;
 		const targetsMainOnly = !broadcast && recipients.length === 1 && recipients[0]!.id === MAIN_AGENT_ID;
 		const isDirectHumanReply =
@@ -439,14 +446,14 @@ export class MultiAgentHub {
 			targetsMainOnly &&
 			(replyParent?.fromHuman === true || (sender.lastWakeWasHuman && requestedDelivery !== "steer"));
 
-		let effectiveDelivery: DeliveryMode = requestedDelivery;
-		let downgradedReason: string | undefined;
-		if (isDirectHumanReply) {
-			effectiveDelivery = "inbox";
-		} else if (!input.fromHuman && requestedDelivery !== "inbox" && hopCount > this.config.maxAutoHops) {
-			effectiveDelivery = "inbox";
-			downgradedReason = `auto-hop limit (${this.config.maxAutoHops}) reached; downgraded to inbox`;
-		}
+		const delivery = isDirectHumanReply ? "inbox" : requestedDelivery;
+		const wake = !input.fromHuman && delivery !== "inbox" ? sender.wakes.next(replyParent) : undefined;
+		const overLimit = wake !== undefined && wake.hopCount > this.config.maxAutoHops;
+		const effectiveDelivery = overLimit ? "inbox" : delivery;
+		const triggerTurn = effectiveDelivery !== "inbox";
+		const downgradedReason = overLimit
+			? `auto-hop limit (${this.config.maxAutoHops}) reached; downgraded to inbox`
+			: undefined;
 
 		const now = Date.now();
 		const envelope: MailEnvelope = {
@@ -458,7 +465,7 @@ export class MultiAgentHub {
 			delivery: requestedDelivery,
 			effectiveDelivery,
 			replyTo: input.replyTo,
-			hopCount,
+			hopCount: triggerTurn && wake ? wake.hopCount : 0,
 			timestamp: now,
 			downgradedReason,
 			fromHuman: input.fromHuman,
@@ -472,9 +479,7 @@ export class MultiAgentHub {
 		}
 
 		sender.lastActiveAt = now;
-		if (input.fromHuman) {
-			sender.autoHopCount = 0;
-		}
+		if (input.fromHuman && triggerTurn) sender.wakes.reset();
 		if (isDirectHumanReply) {
 			sender.repliedToHumanInRun = true;
 		}
@@ -486,22 +491,14 @@ export class MultiAgentHub {
 			input.content,
 		);
 
-		const triggerTurn = !isDirectHumanReply && effectiveDelivery !== "inbox";
 		const deliveryErrors: string[] = [];
 
 		for (const recipient of recipients) {
 			if (!isDirectHumanReply) {
 				recipient.unreadIds.add(envelope.id);
 			}
-			recipient.autoHopCount = input.fromHuman ? 0 : hopCount;
 			recipient.lastActiveAt = now;
-			if (triggerTurn) {
-				recipient.idleSince = undefined;
-				if (recipient.id !== MAIN_AGENT_ID) {
-					recipient.lastWakeWasHuman = input.fromHuman === true;
-					recipient.repliedToHumanInRun = false;
-				}
-			}
+			if (triggerTurn) recipient.idleSince = undefined;
 			this.recordActivity(
 				recipient.id,
 				"mail_in",
@@ -511,14 +508,18 @@ export class MultiAgentHub {
 
 			if (recipient.handle) {
 				try {
-					await recipient.handle.deliverMail(envelope, effectiveDelivery, triggerTurn);
+					if (triggerTurn) recipient.wakes.queue(envelope, wake);
+					const result = await recipient.handle.deliverMail(envelope, effectiveDelivery, triggerTurn);
+					if (triggerTurn && result !== "queued") this.startMail(recipient.id, envelope.id);
 				} catch (error) {
+					recipient.wakes.cancel(envelope.id);
 					deliveryErrors.push(`${recipient.id}: ${error instanceof Error ? error.message : String(error)}`);
 				}
 			}
 		}
 
-		if (downgradedReason) {
+		if (overLimit && !wake.chain.warned) {
+			wake.chain.warned = true;
 			this.hooks.onAutoWakePaused?.(envelope);
 		}
 
@@ -532,7 +533,7 @@ export class MultiAgentHub {
 		return {
 			envelope,
 			deliveredTo: envelope.to,
-			downgraded: downgradedReason !== undefined,
+			downgraded: overLimit,
 			note:
 				deliveryErrors.length > 0
 					? `Partial delivery errors: ${deliveryErrors.join("; ")}`
@@ -734,6 +735,7 @@ export class MultiAgentHub {
 
 		const handle = agent.handle;
 		agent.handle = undefined;
+		agent.wakes.settle();
 		agent.status = "released";
 		agent.releasedAt = Date.now();
 		agent.releaseReason = reason;

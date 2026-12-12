@@ -22,6 +22,12 @@ Lightweight in-process multi-agent mesh extension for [pi](https://pi.dev) built
   - Capacity cap: **6** active subagents with LRU eviction of oldest idle/errored agent.
   - Independent `.jsonl` logs saved under `<sessionDir>/subagents/<parentSessionId>/`; no automatic background respawn on `/resume`.
 
+## Message delivery
+
+- `inbox` (broadcast default) is silent. Progress reports, direct replies to a human and messages downgraded to inbox never advance or replace a wake chain.
+- `followUp` (direct default) and `steer` wake an idle recipient or queue work for a busy one. The chain follows the message Pi actually processes, not the last one queued. Use `replyTo` to follow a specific processed wake when several tasks overlap.
+- After six automatic hops, further wake requests on that chain still arrive in the inbox, with one warning per chain. Human input resets the guard. Inspect mail with `/agents` or `Alt+A`.
+
 ## Tools
 
 | Tool | Available On | Purpose |

@@ -81,6 +81,107 @@ describe("MultiAgentHub", () => {
 		assert.equal(hm.envelope.hopCount, 0);
 	});
 
+	it("keeps progress mail out of the wake chain when main coordinates two workers", async () => {
+		const hub = new MultiAgentHub();
+		const main = createMockHandle();
+		hub.registerMain({ cwd: "/repo" }, main.handle);
+		for (const id of ["waves", "audit"]) {
+			hub.registerAgent({ id, role: "worker", cwd: "/repo", handle: createMockHandle().handle });
+		}
+
+		const send = async (from: string, to: string, delivery: DeliveryMode) =>
+			(await hub.sendMail({ from, to, content: "update", delivery })).envelope;
+
+		// Replay the interleaved traffic that used to demote both completion notices.
+		await send("waves", "main", "inbox");
+		await send("audit", "main", "followUp");
+		await send("main", "audit", "followUp");
+		await send("main", "waves", "inbox");
+		await send("audit", "main", "inbox");
+		await send("main", "waves", "inbox");
+		await send("waves", "main", "inbox");
+		await send("audit", "main", "followUp");
+		await send("waves", "main", "inbox");
+		const task = await send("main", "waves", "followUp");
+		const done = await send("waves", "main", "followUp");
+		const extra = await send("waves", "main", "followUp");
+
+		assert.deepEqual([task.hopCount, done.hopCount, extra.hopCount], [4, 5, 5]);
+		assert.ok(main.delivered.slice(-2).every((m) => m.triggerTurn));
+		assert.ok(hub.getMailHistory().filter((m) => m.delivery === "inbox").every((m) => m.hopCount === 0));
+	});
+
+	it("warns once per chain, keeps every downgraded message, and never propagates a silent hop", async () => {
+		const paused: MailEnvelope[] = [];
+		const hub = new MultiAgentHub({ maxAutoHops: 1 }, { onAutoWakePaused: (m) => paused.push(m) });
+		const main = createMockHandle();
+		hub.registerMain({ cwd: "/repo" }, main.handle);
+		for (const id of ["a", "b"]) {
+			hub.registerAgent({ id, role: "worker", cwd: "/repo", handle: createMockHandle().handle });
+		}
+
+		await hub.sendMail({ from: "main", to: "*", delivery: "steer", content: "go" });
+		const blocked = await Promise.all([
+			hub.sendMail({ from: "a", to: "main", content: "first" }),
+			hub.sendMail({ from: "a", to: "main", delivery: "steer", content: "second" }),
+			hub.sendMail({ from: "b", to: "main", content: "same broadcast chain" }),
+		]);
+		assert.equal(paused.length, 1);
+		assert.ok(blocked.every((result) => result.downgraded && result.note && result.envelope.hopCount === 0));
+		assert.ok(main.delivered.every((m) => !m.triggerTurn && m.effectiveDelivery === "inbox"));
+		assert.deepEqual(hub.getUnreadMail("main"), blocked.map((result) => result.envelope));
+
+		// Neither the demotions nor a passive broadcast replace the active wake.
+		await hub.sendMail({ from: "main", to: "*", content: "FYI" });
+		assert.equal((await hub.sendMail({ from: "a", to: "main", content: "again" })).downgraded, true);
+		assert.equal(paused.length, 1);
+		const fresh = await hub.sendMail({ from: "main", to: "a", content: "new task" });
+		assert.equal(fresh.downgraded, false);
+		await hub.sendMail({ from: "a", to: "main", content: "another chain" });
+		assert.equal(paused.length, 2);
+
+		hub.resetAutoHops();
+		const afterReset = await hub.sendMail({ from: "a", to: "main", content: "resume", replyTo: fresh.envelope.id });
+		assert.equal(afterReset.envelope.hopCount, 1);
+		assert.equal(afterReset.downgraded, false);
+	});
+
+	it("uses the processed wake, not queued or failed mail, and follows explicit reply parents", async () => {
+		const hub = new MultiAgentHub({ maxAutoHops: 2 });
+		const worker = createMockHandle();
+		hub.registerMain({ cwd: "/repo" }, createMockHandle().handle);
+		hub.registerAgent({ id: "worker", role: "worker", cwd: "/repo", handle: worker.handle });
+		hub.registerAgent({ id: "other", role: "worker", cwd: "/repo", handle: createMockHandle().handle });
+
+		const original = await hub.sendMail({ from: "main", to: "worker", content: "first task" });
+		await hub.sendMail({ from: "main", to: "other", content: "second task" });
+		worker.handle.deliverMail = async () => "queued";
+		const queued = await hub.sendMail({ from: "other", to: "worker", content: "queued follow-up" });
+		const before = await hub.sendMail({ from: "worker", to: "main", content: "still on first" });
+		assert.equal(before.envelope.hopCount, 2);
+		assert.equal(before.downgraded, false);
+
+		hub.startMail("worker", queued.envelope.id);
+		const after = await hub.sendMail({ from: "worker", to: "other", content: "second" });
+		assert.equal(after.downgraded, true);
+		const explicit = await hub.sendMail({
+			from: "worker", to: "main", content: "first", replyTo: original.envelope.id,
+		});
+		assert.equal(explicit.downgraded, false);
+		assert.equal(explicit.envelope.hopCount, 2);
+
+		hub.resetAutoHops("main");
+		worker.handle.deliverMail = async () => {
+			throw new Error("unavailable");
+		};
+		await assert.rejects(hub.sendMail({ from: "main", to: "worker", content: "lost" }), /unavailable/);
+		assert.equal((await hub.sendMail({ from: "worker", to: "other", content: "retry" })).downgraded, true);
+
+		hub.updateStatus("worker", "idle");
+		const independent = await hub.sendMail({ from: "worker", to: "other", content: "new run" });
+		assert.equal(independent.envelope.hopCount, 1);
+	});
+
 	it("detects wait cycles (deadlock) and resolves reply waits cleanly", async () => {
 		const hub = new MultiAgentHub();
 		hub.registerMain({ cwd: "/repo" }, createMockHandle().handle);
@@ -196,6 +297,7 @@ describe("MultiAgentHub", () => {
 			replyTo: hm1.envelope.id,
 		});
 		assert.equal(reply1.envelope.directHumanReply, true);
+		assert.equal(reply1.envelope.hopCount, 0);
 		assert.equal(mainMock.delivered.at(-1)!.triggerTurn, false);
 		assert.equal(hub.getSnapshot(MAIN_AGENT_ID)?.unreadCount, 0);
 		hub.updateStatus("alpha", "idle", { lastOutput: "hi human!" });

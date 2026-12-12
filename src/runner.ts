@@ -357,6 +357,7 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 							this.hub.updateStatus(id, "error", { lastError: message });
 						});
 					}
+					return "queued";
 				},
 				abort: async () => {
 					await childSession.abort();

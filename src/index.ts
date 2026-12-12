@@ -21,6 +21,7 @@ import {
 } from "./tools.ts";
 import {
 	BROADCAST_TARGET,
+	type AgentHandle,
 	type DeliveryMode,
 	type DirectReplyEntryData,
 	MAIN_AGENT_ID,
@@ -119,7 +120,7 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 			},
 			onAutoWakePaused: (envelope) => {
 				currentCtx?.ui.notify(
-					`Auto-wake paused (hop limit ${hub.config.maxAutoHops}): ${envelope.from} → ${envelope.to.join(",")}. Check /agents.`,
+					`Auto-wake limit (${hub.config.maxAutoHops} hops): ${envelope.from} → ${envelope.to.join(",")} routed to inbox. Check /agents.`,
 					"warning",
 				);
 			},
@@ -145,7 +146,7 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	const coordinator = new MultiAgentCoordinator(pi, hub, worktreeManager);
 	const ui = new AgentUiController(coordinator, dashboardShortcut);
 
-	const mainHandle = {
+	const mainHandle: AgentHandle = {
 		deliverMail: async (envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean) => {
 			// Replies to direct human `@agent-id` messages render immediately as a TUI card
 			// without waking `main` or adding side-chat to `main`'s LLM context.
@@ -189,6 +190,7 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 					triggerTurn,
 				},
 			);
+			return "queued";
 		},
 		abort: async () => {
 			currentCtx?.abort();
