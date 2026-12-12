@@ -45,6 +45,11 @@ export interface HubHooks {
 	) => Promise<WorktreeCleanupResult>;
 	onAutoWakePaused?: (envelope: MailEnvelope) => void;
 	onAgentReleased?: (snapshot: AgentSnapshot, worktreeResult?: WorktreeCleanupResult) => void;
+	/**
+	 * Called when a subagent woken directly by human `@id` settles with assistant output
+	 * without having sent a reply back via `agent_send`, so the human still sees its answer.
+	 */
+	onDirectHumanFallbackReply?: (agentId: AgentId, content: string) => void;
 }
 
 interface InternalAgent {
@@ -71,6 +76,8 @@ interface InternalAgent {
 	releaseReason?: string;
 	ttlMs: number;
 	autoHopCount: number;
+	lastWakeWasHuman: boolean;
+	repliedToHumanInRun: boolean;
 	handle?: AgentHandle;
 	activity: ActivityItem[];
 }
@@ -184,6 +191,8 @@ export class MultiAgentHub {
 			idleSince: now,
 			ttlMs: 0,
 			autoHopCount: 0,
+			lastWakeWasHuman: false,
+			repliedToHumanInRun: false,
 			handle,
 			activity: [],
 		});
@@ -257,6 +266,8 @@ export class MultiAgentHub {
 			lastActiveAt: now,
 			ttlMs: input.ttlMs ?? this.config.idleTtlMs,
 			autoHopCount: 0,
+			lastWakeWasHuman: false,
+			repliedToHumanInRun: false,
 			handle: input.handle,
 			activity: [],
 		};
@@ -294,7 +305,20 @@ export class MultiAgentHub {
 			agent.idleSince = undefined;
 		}
 
+		let fallbackReplyText: string | undefined;
+		if (id !== MAIN_AGENT_ID && isSettledStatus(status) && agent.lastWakeWasHuman) {
+			if (!agent.repliedToHumanInRun && status === "idle") {
+				const text = (details.lastOutput ?? agent.lastOutput)?.trim();
+				if (text) fallbackReplyText = text;
+			}
+			agent.lastWakeWasHuman = false;
+			agent.repliedToHumanInRun = false;
+		}
+
 		this.emitChange();
+		if (fallbackReplyText) {
+			this.hooks.onDirectHumanFallbackReply?.(id, fallbackReplyText);
+		}
 		if (isSettledStatus(status)) {
 			this.notifyWaiters();
 		}
@@ -408,9 +432,18 @@ export class MultiAgentHub {
 		const requestedDelivery: DeliveryMode = input.delivery ?? (broadcast ? "inbox" : "followUp");
 		const hopCount = input.fromHuman ? 0 : sender.autoHopCount + 1;
 
+		const replyParent = input.replyTo ? this.mailLog.find((m) => m.id === input.replyTo) : undefined;
+		const targetsMainOnly = !broadcast && recipients.length === 1 && recipients[0]!.id === MAIN_AGENT_ID;
+		const isDirectHumanReply =
+			!input.fromHuman &&
+			targetsMainOnly &&
+			(replyParent?.fromHuman === true || (sender.lastWakeWasHuman && requestedDelivery !== "steer"));
+
 		let effectiveDelivery: DeliveryMode = requestedDelivery;
 		let downgradedReason: string | undefined;
-		if (!input.fromHuman && requestedDelivery !== "inbox" && hopCount > this.config.maxAutoHops) {
+		if (isDirectHumanReply) {
+			effectiveDelivery = "inbox";
+		} else if (!input.fromHuman && requestedDelivery !== "inbox" && hopCount > this.config.maxAutoHops) {
 			effectiveDelivery = "inbox";
 			downgradedReason = `auto-hop limit (${this.config.maxAutoHops}) reached; downgraded to inbox`;
 		}
@@ -429,7 +462,8 @@ export class MultiAgentHub {
 			timestamp: now,
 			downgradedReason,
 			fromHuman: input.fromHuman,
-			readBy: [],
+			directHumanReply: isDirectHumanReply || undefined,
+			readBy: isDirectHumanReply ? [MAIN_AGENT_ID] : [],
 		};
 
 		this.mailLog.push(envelope);
@@ -441,28 +475,37 @@ export class MultiAgentHub {
 		if (input.fromHuman) {
 			sender.autoHopCount = 0;
 		}
+		if (isDirectHumanReply) {
+			sender.repliedToHumanInRun = true;
+		}
 		const targetLabel = broadcast ? "*" : envelope.to.join(",");
 		this.recordActivity(
 			sender.id,
 			"mail_out",
-			`→ ${targetLabel} [${effectiveDelivery}]: ${previewOneLine(input.content, 72)}`,
+			`→ ${targetLabel} [${isDirectHumanReply ? "direct-reply" : effectiveDelivery}]: ${previewOneLine(input.content, 72)}`,
 			input.content,
 		);
 
-		const triggerTurn = effectiveDelivery !== "inbox";
+		const triggerTurn = !isDirectHumanReply && effectiveDelivery !== "inbox";
 		const deliveryErrors: string[] = [];
 
 		for (const recipient of recipients) {
-			recipient.unreadIds.add(envelope.id);
+			if (!isDirectHumanReply) {
+				recipient.unreadIds.add(envelope.id);
+			}
 			recipient.autoHopCount = input.fromHuman ? 0 : hopCount;
 			recipient.lastActiveAt = now;
 			if (triggerTurn) {
 				recipient.idleSince = undefined;
+				if (recipient.id !== MAIN_AGENT_ID) {
+					recipient.lastWakeWasHuman = input.fromHuman === true;
+					recipient.repliedToHumanInRun = false;
+				}
 			}
 			this.recordActivity(
 				recipient.id,
 				"mail_in",
-				`← ${input.from}${input.fromHuman ? " (human)" : ""} [${effectiveDelivery}]: ${previewOneLine(input.content, 72)}`,
+				`← ${input.from}${input.fromHuman ? " (human)" : ""} [${isDirectHumanReply ? "direct-reply" : effectiveDelivery}]: ${previewOneLine(input.content, 72)}`,
 				input.content,
 			);
 

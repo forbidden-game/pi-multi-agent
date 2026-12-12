@@ -73,6 +73,8 @@ export interface MailEnvelope {
 	timestamp: number;
 	downgradedReason?: string;
 	fromHuman?: boolean;
+	/** True when this mail to `main` is replying to a human `@agent-id` direct message (render only, do not wake `main`). */
+	directHumanReply?: boolean;
 	readBy: AgentId[];
 }
 
@@ -206,6 +208,17 @@ export interface MailMessageDetails {
 	replyTo?: string;
 	timestamp: number;
 	downgradedReason?: string;
+	directHumanReply?: boolean;
+}
+
+export interface DirectReplyEntryData {
+	direction: "in" | "out";
+	from: string;
+	to: string;
+	delivery: DeliveryMode;
+	content: string;
+	replyTo?: string;
+	timestamp: number;
 }
 
 export function createEmptyUsage(): AgentUsage {

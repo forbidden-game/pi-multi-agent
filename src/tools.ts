@@ -63,7 +63,10 @@ export function formatMailForPrompt(envelope: MailEnvelope): string {
 	];
 	if (envelope.replyTo) headerParts.push(`replyTo=${envelope.replyTo}`);
 	if (envelope.downgradedReason) headerParts.push(`note="${envelope.downgradedReason}"`);
-	return `${headerParts.join(" ")}\n\n${envelope.content}`;
+	const humanHint = envelope.fromHuman
+		? `\n[Direct message from the human user — reply via agent_send(to="main", replyTo="${envelope.id}") or answer directly; your response will be displayed to the user without waking main.]`
+		: "";
+	return `${headerParts.join(" ")}${humanHint}\n\n${envelope.content}`;
 }
 
 export function formatSnapshotOneLine(snap: AgentSnapshot): string {

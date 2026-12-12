@@ -163,4 +163,71 @@ describe("MultiAgentHub", () => {
 		assert.deepEqual(reapedErr, ["a3"]);
 		assert.equal(hub.getSnapshot("a3")?.releaseReason, "error-timeout");
 	});
+
+	it("keeps direct human @agent replies non-waking on main and falls back to plain output when agent_send is skipped", async () => {
+		const fallbacks: Array<{ id: string; text: string }> = [];
+		const hub = new MultiAgentHub(
+			{},
+			{
+				onDirectHumanFallbackReply: (id, text) => fallbacks.push({ id, text }),
+			},
+		);
+		const mainMock = createMockHandle();
+		const alphaMock = createMockHandle();
+
+		hub.registerMain({ cwd: "/repo" }, mainMock.handle);
+		hub.registerAgent({ id: "alpha", role: "scout", cwd: "/repo", handle: alphaMock.handle });
+		hub.updateStatus("alpha", "idle");
+
+		// 1) Human sends @alpha directly -> alpha replies via agent_send(followUp) -> does NOT wake main!
+		const hm1 = await hub.sendMail({
+			from: MAIN_AGENT_ID,
+			to: "alpha",
+			content: "hello alpha",
+			delivery: "followUp",
+			fromHuman: true,
+		});
+		hub.updateStatus("alpha", "running");
+		const reply1 = await hub.sendMail({
+			from: "alpha",
+			to: MAIN_AGENT_ID,
+			content: "hi human!",
+			delivery: "followUp",
+			replyTo: hm1.envelope.id,
+		});
+		assert.equal(reply1.envelope.directHumanReply, true);
+		assert.equal(mainMock.delivered.at(-1)!.triggerTurn, false);
+		assert.equal(hub.getSnapshot(MAIN_AGENT_ID)?.unreadCount, 0);
+		hub.updateStatus("alpha", "idle", { lastOutput: "hi human!" });
+		assert.equal(fallbacks.length, 0, "should not duplicate fallback when agent_send was used");
+
+		// 2) Human sends @alpha -> alpha settles with plain text (no agent_send) -> fallback fires!
+		await hub.sendMail({
+			from: MAIN_AGENT_ID,
+			to: "alpha",
+			content: "count files",
+			delivery: "followUp",
+			fromHuman: true,
+		});
+		hub.updateStatus("alpha", "running");
+		hub.updateStatus("alpha", "idle", { lastOutput: "There are 8 files." });
+		assert.deepEqual(fallbacks, [{ id: "alpha", text: "There are 8 files." }]);
+
+		// 3) Main LLM (non-human) wakes alpha -> alpha's followUp DOES wake main normally.
+		await hub.sendMail({
+			from: MAIN_AGENT_ID,
+			to: "alpha",
+			content: "do delegated task",
+			delivery: "followUp",
+		});
+		hub.updateStatus("alpha", "running");
+		const normalReply = await hub.sendMail({
+			from: "alpha",
+			to: MAIN_AGENT_ID,
+			content: "task complete",
+			delivery: "followUp",
+		});
+		assert.equal(normalReply.envelope.directHumanReply, undefined);
+		assert.equal(mainMock.delivered.at(-1)!.triggerTurn, true);
+	});
 });
