@@ -4,16 +4,44 @@ Lightweight in-process multi-agent mesh extension for [pi](https://pi.dev) built
 
 ## Features
 
-- **In-process SDK execution**: Sub-second startup, low memory footprint, shared `ModelRuntime`, zero IPC overhead.
-- **Codemode-only by default**: Every subagent runs with `codemode` (`mode: "only"`) and a minimal tool allowlist; built-in `scout` role adds the host's web search extension on demand.
-- **Direct agent-to-agent messaging**: Full mesh P2P messaging and broadcast (`*`) with `followUp`, `steer`, and silent `inbox` delivery, plus cycle deadlock detection and auto-hop storm guards.
-- **Optional git worktree isolation**: Create external worktrees strictly from `HEAD` under `~/.pi/agent/worktrees/<repo>/<session>/<agent>` for safe parallel edits; auto-removes clean worktrees and preserves dirty/unmerged work.
-- **Live observability**: Footer summary, compact real-time widget above the editor, interactive `/agents` overlay (`Ctrl+Shift+A`) with Live / Mail / Worktree tabs, and direct `@agent-id <message>` input routing.
-- **Lifecycle & auto-release**: Resident agents stay idle until idle TTL (default 15m), error TTL (default 5m), LRU capacity eviction (default 6 active), manual stop, or host session shutdown. Independent `.jsonl` session logs are preserved without auto-respawning on `/resume`.
+- **In-process SDK execution**: Sub-second startup, shared `ModelRuntime`, zero IPC overhead, automatic `PI_CODEMODE_MAX_WORKERS` bump (`maxActiveAgents + 2`).
+- **Codemode-only by default**: Subagents run with `codemode` (`mode: "only"`) and strict tool allowlists; mesh tools use `exposure: "model-only"` so orchestration never deadlocks QuickJS codemode workers.
+- **Minimal built-in roles + Markdown presets**:
+  - `worker` (default): coding agent (`read`, `edit`, `write`, `bash`, `grep`, `find`, `ls` via `codemode`).
+  - `scout`: read-only research agent (`read`, `grep`, `find`, `ls` + host's web search extension discovered dynamically, e.g. `pi-web-access`, via `codemode`).
+  - Optional presets auto-loaded from `~/.pi/agent/agents/*.md` and trusted `.pi/agents/*.md`, with inline overrides on `agent_spawn`.
+- **Direct P2P messaging & broadcast**: Any agent can message any other agent, `main`, or broadcast `*` with `followUp`, `steer`, or silent `inbox` delivery, protected by DFS wait-cycle deadlock detection and an auto-hop storm guard (`maxAutoHops = 6`).
+- **Optional git worktree isolation**: `worktree: true` creates an isolated branch strictly from `HEAD` under `~/.pi/agent/worktrees/<repo-slug>/<session>/<agent-id>`. Clean untouched worktrees auto-remove on release; dirty or committed worktrees are preserved for merge/inspection.
+- **Live observability & direct routing**:
+  - Footer status summary + real-time widget above editor (throttled at 100ms).
+  - `/agents` or `Ctrl+Shift+A` interactive Dashboard Overlay (`Live`, `Mail`, `Worktrees` tabs).
+  - Direct human routing in the main editor: `@agent-id <message>` (`followUp`), `!@agent-id <message>` (`steer`), `@* <message>` (broadcast). Non-matching `@file` mentions pass through to pi normally.
+- **Lifecycle & auto-release**:
+  - Resident idle TTL: **15m** (override with `ttlMinutes`, `0` disables timeout; protected while unread mail or active waiters exist).
+  - Error/aborted TTL: **5m**.
+  - Capacity cap: **6** active subagents with LRU eviction of oldest idle/errored agent.
+  - Independent `.jsonl` logs saved under `<sessionDir>/subagents/<parentSessionId>/`; no automatic background respawn on `/resume`.
+
+## Tools
+
+| Tool | Available On | Purpose |
+|---|---|---|
+| `agent_spawn` | `main` only | Spawn a resident subagent (`role`, `worktree`, `search`, `model`, `tools`, `task`, `ttlMinutes`) |
+| `agent_stop` | `main` only | Release a subagent (`forceCleanupWorktree` optional) |
+| `agent_send` | All agents | Direct or `*` broadcast messaging (`followUp` / `steer` / `inbox`) |
+| `agent_wait` | All agents | Wait for agents to settle or reply (`replyTo`, `timeoutMs`, deadlock detection) |
+| `agent_list` | All agents | List team snapshots or inspect one agent (`id`) with activity, mail, and worktree diff |
+
+## Commands & Shortcuts
+
+- `Ctrl+Shift+A` / `/agents` — Open interactive Multi-Agent Dashboard
+- `/agents toggle` — Collapse/expand the live widget above the editor
+- `/agents stop <id> [--force]` / `/agents stop-all` — Release agent(s)
+- `/agents send <id|*> <message>` — Send message directly from CLI command
+- `/agents wt <merge|squash|clean> <id>` — Merge or force-remove an agent's worktree
+- `@<id> <message>` / `!@<id> <message>` — Send directly to an agent from the main editor
 
 ## Installation
-
-Symlink this repository into `~/.pi/agent/extensions/multi-agent`:
 
 ```bash
 ln -s /home/eipi10/Work/pi-multi-agent ~/.pi/agent/extensions/multi-agent
