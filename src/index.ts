@@ -22,14 +22,22 @@ import {
 import {
 	BROADCAST_TARGET,
 	type DeliveryMode,
+	type DirectReplyEntryData,
 	MAIN_AGENT_ID,
 	type MailEnvelope,
 	type MailMessageDetails,
 } from "./types.ts";
-import { AgentUiController, openAgentsDashboard, registerMailRenderer } from "./ui.ts";
+import {
+	AgentUiController,
+	DIRECT_REPLY_ENTRY_TYPE,
+	openAgentsDashboard,
+	registerDirectReplyRenderer,
+	registerMailRenderer,
+} from "./ui.ts";
 import { WorktreeManager } from "./worktree.ts";
 
 const DIRECT_MENTION_RE = /^(!?)@([a-zA-Z0-9][a-zA-Z0-9._-]{0,47}|\*)\s+([\s\S]+)$/;
+const DEFAULT_DASHBOARD_SHORTCUT = "alt+a";
 
 function createAgentAutocompleteProvider(
 	current: AutocompleteProvider,
@@ -93,6 +101,16 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 		baseDir: path.join(getAgentDir(), "worktrees"),
 	});
 
+	const dashboardShortcut = process.env.PI_MULTIAGENT_SHORTCUT?.trim() || DEFAULT_DASHBOARD_SHORTCUT;
+
+	const appendDirectReplyCard = (data: DirectReplyEntryData): void => {
+		try {
+			pi.appendEntry(DIRECT_REPLY_ENTRY_TYPE, data);
+		} catch {
+			// session may be unavailable
+		}
+	};
+
 	const hub = new MultiAgentHub(
 		{},
 		{
@@ -111,14 +129,39 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 					currentCtx?.ui.notify(`Auto-released @${snapshot.id} (${snapshot.releaseReason})${wtNote}`, "info");
 				}
 			},
+			onDirectHumanFallbackReply: (agentId, content) => {
+				appendDirectReplyCard({
+					direction: "in",
+					from: agentId,
+					to: "you",
+					delivery: "inbox",
+					content,
+					timestamp: Date.now(),
+				});
+			},
 		},
 	);
 
 	const coordinator = new MultiAgentCoordinator(pi, hub, worktreeManager);
-	const ui = new AgentUiController(coordinator);
+	const ui = new AgentUiController(coordinator, dashboardShortcut);
 
 	const mainHandle = {
 		deliverMail: async (envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean) => {
+			// Replies to direct human `@agent-id` messages render immediately as a TUI card
+			// without waking `main` or adding side-chat to `main`'s LLM context.
+			if (envelope.directHumanReply) {
+				appendDirectReplyCard({
+					direction: "in",
+					from: envelope.from,
+					to: "you",
+					delivery: envelope.delivery,
+					content: envelope.content,
+					replyTo: envelope.replyTo,
+					timestamp: envelope.timestamp,
+				});
+				return;
+			}
+
 			const details: MailMessageDetails = {
 				envelopeId: envelope.id,
 				from: envelope.from,
@@ -154,6 +197,7 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	};
 
 	registerMailRenderer(pi);
+	registerDirectReplyRenderer(pi);
 	registerMeshTools(pi, MAIN_AGENT_ID, coordinator);
 	registerOrchestratorTools(pi, coordinator);
 
@@ -269,8 +313,15 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 				delivery,
 				fromHuman: true,
 			});
-			const targetDisplay = target === BROADCAST_TARGET ? `all (${res.deliveredTo.join(", ")})` : `@${target}`;
-			ctx.ui.notify(`Sent [${delivery}] to ${targetDisplay}`, "info");
+			const targetDisplay = target === BROADCAST_TARGET ? `*(${res.deliveredTo.join(",")})` : target;
+			appendDirectReplyCard({
+				direction: "out",
+				from: "you",
+				to: targetDisplay,
+				delivery,
+				content: body,
+				timestamp: res.envelope.timestamp,
+			});
 		} catch (error) {
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 		}
@@ -283,7 +334,7 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 		currentCtx = undefined;
 	});
 
-	pi.registerShortcut("ctrl+shift+a", {
+	pi.registerShortcut(dashboardShortcut, {
 		description: "Open Multi-Agent Dashboard",
 		handler: async (ctx) => {
 			await openAgentsDashboard(ctx, coordinator);

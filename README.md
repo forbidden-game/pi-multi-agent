@@ -13,9 +13,9 @@ Lightweight in-process multi-agent mesh extension for [pi](https://pi.dev) built
 - **Direct P2P messaging & broadcast**: Any agent can message any other agent, `main`, or broadcast `*` with `followUp`, `steer`, or silent `inbox` delivery, protected by DFS wait-cycle deadlock detection and an auto-hop storm guard (`maxAutoHops = 6`).
 - **Optional git worktree isolation**: `worktree: true` creates an isolated branch strictly from `HEAD` under `~/.pi/agent/worktrees/<repo-slug>/<session>/<agent-id>`. Clean untouched worktrees auto-remove on release; dirty or committed worktrees are preserved for merge/inspection.
 - **Live observability & direct routing**:
-  - Footer status summary + real-time widget above editor (throttled at 100ms).
-  - `/agents` or `Ctrl+Shift+A` interactive Dashboard Overlay (`Live`, `Mail`, `Worktrees` tabs).
-  - Direct human routing in the main editor: `@agent-id <message>` (`followUp`), `!@agent-id <message>` (`steer`), `@* <message>` (broadcast). Non-matching `@file` mentions pass through to pi normally.
+  - Footer status summary + real-time widget above editor (throttled at 100ms), showing each agent's status, worktree branch, `model:thinkingLevel`, activity, context %, and cost.
+  - `/agents` or `Alt+A` (override with `PI_MULTIAGENT_SHORTCUT`) interactive Dashboard Overlay (`Live`, `Mail`, `Worktrees` tabs).
+  - Direct human routing in the main editor: `@agent-id <message>` (`followUp`), `!@agent-id <message>` (`steer`), `@* <message>` (broadcast). Replies to direct human messages render as instant TUI cards without waking `main` or polluting `main`'s LLM context. Non-matching `@file` mentions pass through to pi normally.
 - **Lifecycle & auto-release**:
   - Resident idle TTL: **15m** (override with `ttlMinutes`, `0` disables timeout; protected while unread mail or active waiters exist).
   - Error/aborted TTL: **5m**.
@@ -34,7 +34,7 @@ Lightweight in-process multi-agent mesh extension for [pi](https://pi.dev) built
 
 ## Commands & Shortcuts
 
-- `Ctrl+Shift+A` / `/agents` — Open interactive Multi-Agent Dashboard
+- `Alt+A` (customizable via `PI_MULTIAGENT_SHORTCUT`) / `/agents` — Open interactive Multi-Agent Dashboard
 - `/agents toggle` — Collapse/expand the live widget above the editor
 - `/agents stop <id> [--force]` / `/agents stop-all` — Release agent(s)
 - `/agents send <id|*> <message>` — Send message directly from CLI command

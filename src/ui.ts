@@ -15,15 +15,37 @@ import {
 	type AgentId,
 	type AgentSnapshot,
 	type AgentStatus,
+	type DirectReplyEntryData,
 	isBusyStatus,
 	MAIN_AGENT_ID,
 	type MailMessageDetails,
 	type WorktreeInfo,
 } from "./types.ts";
 
+export const DIRECT_REPLY_ENTRY_TYPE = "multiagent:direct-reply";
+
 const STATUS_KEY = "multi-agent";
 const WIDGET_KEY = "multi-agent";
 const THROTTLE_MS = 100;
+
+export function formatShortcutLabel(shortcut: string): string {
+	return shortcut
+		.split("+")
+		.map((part) => (part.length <= 1 ? part.toUpperCase() : part[0]!.toUpperCase() + part.slice(1)))
+		.join("+");
+}
+
+function formatModelTag(model?: string, thinkingLevel?: string): string {
+	const shortModel = model ? (model.includes("/") ? model.slice(model.indexOf("/") + 1) : model) : "default";
+	const thinking = thinkingLevel && thinkingLevel !== "off" ? `:${thinkingLevel}` : "";
+	return `${shortModel}${thinking}`;
+}
+
+function formatCost(cost: number): string {
+	if (cost <= 0) return "$0.00";
+	if (cost < 0.01) return `$${cost.toFixed(4)}`;
+	return `$${cost.toFixed(3)}`;
+}
 
 function statusGlyph(status: AgentStatus): { icon: string; color: "accent" | "success" | "warning" | "error" | "muted" | "dim" } {
 	switch (status) {
@@ -56,6 +78,7 @@ function formatAge(ms: number): string {
 }
 
 function formatAgentRow(snap: AgentSnapshot, theme: Theme, width: number): string {
+	const safeWidth = Math.max(24, width);
 	const { icon, color } = statusGlyph(snap.status);
 	const iconStr = theme.fg(color, icon);
 	const idStr = theme.fg(snap.status === "released" ? "dim" : "accent", snap.id);
@@ -76,6 +99,8 @@ function formatAgentRow(snap: AgentSnapshot, theme: Theme, width: number): strin
 		wtStr = theme.fg("dim", "[shared]");
 	}
 
+	const modelStr = theme.fg("muted", formatModelTag(snap.model, snap.thinkingLevel));
+
 	let activityStr: string;
 	if (snap.status === "released") {
 		activityStr = theme.fg("dim", `released (${snap.releaseReason ?? "stopped"})`);
@@ -87,7 +112,7 @@ function formatAgentRow(snap: AgentSnapshot, theme: Theme, width: number): strin
 				: "";
 		activityStr = theme.fg("success", `idle ${idleAge}`) + theme.fg("dim", ttlLeft);
 	} else if (snap.status === "error") {
-		activityStr = theme.fg("error", `err: ${(snap.lastError ?? "failed").replace(/\s+/g, " ").slice(0, 40)}`);
+		activityStr = theme.fg("error", `err: ${(snap.lastError ?? "failed").replace(/\s+/g, " ").slice(0, 48)}`);
 	} else if (snap.status === "aborted") {
 		activityStr = theme.fg("error", "aborted");
 	} else {
@@ -99,18 +124,56 @@ function formatAgentRow(snap: AgentSnapshot, theme: Theme, width: number): strin
 	if (snap.unreadCount > 0) tailParts.push(theme.fg("warning", `✉${snap.unreadCount}`));
 	if (snap.queuedCount > 0) tailParts.push(theme.fg("muted", `q:${snap.queuedCount}`));
 	if (snap.usage.contextPercent !== undefined) tailParts.push(theme.fg("dim", `ctx:${Math.round(snap.usage.contextPercent)}%`));
-	if (snap.usage.cost > 0) tailParts.push(theme.fg("dim", `$${snap.usage.cost.toFixed(3)}`));
+	tailParts.push(theme.fg(snap.usage.cost > 0 ? "muted" : "dim", formatCost(snap.usage.cost)));
 
-	const tail = tailParts.length > 0 ? `  ${tailParts.join(" ")}` : "";
-	const line = `${iconStr} ${idStr}${roleStr} ${wtStr} ${activityStr}${tail}`;
-	return truncateToWidth(line, Math.max(10, width));
+	const leftPrefix = `${iconStr} ${idStr}${roleStr} ${wtStr} ${modelStr}`;
+	const rightMeta = tailParts.join(" ");
+	const sep = ` ${theme.fg("dim", "·")} `;
+
+	// Reserve space for leftPrefix (includes model:thinking) and rightMeta (includes $cost)
+	// so long activity text never pushes model, thinking level, or cost off-screen.
+	const activityBudget = safeWidth - visibleWidth(leftPrefix) - visibleWidth(rightMeta) - visibleWidth(sep) - 2;
+	if (activityBudget >= 10) {
+		const clippedActivity = truncateToWidth(activityStr, activityBudget);
+		return truncateToWidth(`${leftPrefix}${sep}${clippedActivity}  ${rightMeta}`, safeWidth);
+	}
+	return truncateToWidth(`${leftPrefix}  ${rightMeta}`, safeWidth);
 }
 
 function formatPlainAgentRow(snap: AgentSnapshot): string {
 	const { icon } = statusGlyph(snap.status);
 	const wt = snap.worktree ? `[wt:${snap.worktree.branch}]` : "[shared]";
+	const model = formatModelTag(snap.model, snap.thinkingLevel);
 	const act = snap.currentActivity ?? snap.status;
-	return `${icon} ${snap.id}(${snap.role}) ${wt} ${act}`;
+	return `${icon} ${snap.id}(${snap.role}) ${wt} ${model} · ${act} ${formatCost(snap.usage.cost)}`;
+}
+
+export function registerDirectReplyRenderer(pi: ExtensionAPI): void {
+	pi.registerEntryRenderer(DIRECT_REPLY_ENTRY_TYPE, (entry, options, theme) => {
+		const data = entry.data as DirectReplyEntryData | undefined;
+		if (!data) return new Text("", 0, 0);
+
+		const isOut = data.direction === "out";
+		const arrow = isOut
+			? theme.fg("muted", `[you → @${data.to}${data.delivery === "steer" ? " · steer" : ""}]`)
+			: theme.fg("accent", `[@${data.from} → you]`);
+
+		const lines = data.content.split("\n");
+		const MAX_COLLAPSED_LINES = 10;
+		let body = data.content;
+		if (!options.expanded && lines.length > MAX_COLLAPSED_LINES) {
+			const hidden = lines.length - MAX_COLLAPSED_LINES;
+			body = `${lines.slice(0, MAX_COLLAPSED_LINES).join("\n")}\n${theme.fg(
+				"dim",
+				`… ${hidden} more line(s) (${options.keyHint("app.tools.expand", "to expand")})`,
+			)}`;
+		}
+
+		const rendered = isOut ? `${arrow} ${body}` : `${arrow}\n${body}`;
+		const box = new Box(options.outputPad, 0, (t) => theme.bg("customMessageBg", t));
+		box.addChild(new Text(rendered, 0, 0));
+		return box;
+	});
 }
 
 export function registerMailRenderer(pi: ExtensionAPI): void {
@@ -150,6 +213,7 @@ export function registerMailRenderer(pi: ExtensionAPI): void {
 
 export class AgentUiController {
 	private readonly coordinator: MultiAgentCoordinator;
+	private readonly shortcutLabel: string;
 	private ctx?: ExtensionContext;
 	private unsubscribe?: () => void;
 	private throttleTimer?: ReturnType<typeof setTimeout>;
@@ -158,8 +222,9 @@ export class AgentUiController {
 	private widgetComponent?: Component;
 	private collapsed = false;
 
-	constructor(coordinator: MultiAgentCoordinator) {
+	constructor(coordinator: MultiAgentCoordinator, shortcut = "alt+a") {
 		this.coordinator = coordinator;
+		this.shortcutLabel = formatShortcutLabel(shortcut);
 	}
 
 	attach(ctx: ExtensionContext): void {
@@ -280,19 +345,21 @@ export class AgentUiController {
 	private renderWidgetLines(theme: Theme, width: number): string[] {
 		const hub = this.coordinator.hub;
 		const active = hub.listSnapshots({ includeMain: false, includeReleased: false });
+		const allSubs = hub.listSnapshots({ includeMain: false, includeReleased: true });
+		const totalCost = allSubs.reduce((sum, s) => sum + s.usage.cost, 0);
 		const preservedWts = hub.getWorktrees().filter((entry) => entry.status === "released" && entry.worktree.preserved);
 		const mainUnread = hub.getSnapshot(MAIN_AGENT_ID)?.unreadCount ?? 0;
 
 		if (this.collapsed) {
-			const summary = `${theme.fg("accent", "Agents")} (${active.length}/${hub.config.maxActiveAgents})${
+			const summary = `${theme.fg("accent", "Agents")} (${active.length}/${hub.config.maxActiveAgents}) ${theme.fg("muted", formatCost(totalCost))}${
 				mainUnread > 0 ? theme.fg("warning", ` ✉${mainUnread}`) : ""
-			}${preservedWts.length > 0 ? theme.fg("warning", ` · ${preservedWts.length} preserved wt`) : ""} ${theme.fg("dim", "— /agents or Ctrl+Shift+A")}`;
+			}${preservedWts.length > 0 ? theme.fg("warning", ` · ${preservedWts.length} preserved wt`) : ""} ${theme.fg("dim", `— /agents or ${this.shortcutLabel}`)}`;
 			return [truncateToWidth(summary, Math.max(10, width))];
 		}
 
-		const header = `${theme.fg("dim", "──")} ${theme.fg("accent", `Agents (${active.length}/${hub.config.maxActiveAgents})`)}${
+		const header = `${theme.fg("dim", "──")} ${theme.fg("accent", `Agents (${active.length}/${hub.config.maxActiveAgents})`)} ${theme.fg("muted", formatCost(totalCost))}${
 			mainUnread > 0 ? ` ${theme.fg("warning", `✉${mainUnread} unread`)}` : ""
-		} ${theme.fg("dim", "· @id <msg> · Ctrl+Shift+A dashboard ──")}`;
+		} ${theme.fg("dim", `· @id <msg> · ${this.shortcutLabel} dashboard ──`)}`;
 
 		const lines: string[] = [truncateToWidth(header, Math.max(10, width))];
 		for (const snap of active) {
