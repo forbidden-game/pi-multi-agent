@@ -12,10 +12,9 @@ import {
 import { MultiAgentHub } from "./hub.ts";
 import { MultiAgentCoordinator } from "./runner.ts";
 import {
+	buildMailDeliveryPayload,
 	buildRosterNotice,
 	buildTopologySignature,
-	formatMailForPrompt,
-	MAIL_CUSTOM_TYPE,
 	registerMeshTools,
 	registerOrchestratorTools,
 } from "./tools.ts";
@@ -26,7 +25,6 @@ import {
 	type DirectReplyEntryData,
 	MAIN_AGENT_ID,
 	type MailEnvelope,
-	type MailMessageDetails,
 } from "./types.ts";
 import {
 	AgentUiController,
@@ -163,33 +161,13 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 				return;
 			}
 
-			const details: MailMessageDetails = {
-				envelopeId: envelope.id,
-				from: envelope.from,
-				to: envelope.to,
-				broadcast: envelope.broadcast,
-				delivery: envelope.delivery,
-				effectiveDelivery,
-				replyTo: envelope.replyTo,
-				timestamp: envelope.timestamp,
-				downgradedReason: envelope.downgradedReason,
-			};
+			const { message, options } = buildMailDeliveryPayload(envelope, effectiveDelivery, triggerTurn);
 
 			// Strict interruption rule for main:
-			// - followUp / steer => triggers main turn
-			// - inbox => card + unread badge only, never interrupts typing
-			pi.sendMessage(
-				{
-					customType: MAIL_CUSTOM_TYPE,
-					content: formatMailForPrompt(envelope),
-					display: true,
-					details,
-				},
-				{
-					deliverAs: effectiveDelivery === "inbox" ? "nextTurn" : effectiveDelivery,
-					triggerTurn,
-				},
-			);
+			// - followUp / steer => triggers main turn (or queues into the active run)
+			// - inbox => appends card + unread badge without starting a turn (immediately when idle,
+			//   or at turn_end when streaming)
+			pi.sendMessage(message, options);
 			return "queued";
 		},
 		abort: async () => {
@@ -244,7 +222,6 @@ export default function multiAgentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_start", () => {
-		hub.markInboxRead(MAIN_AGENT_ID);
 		hub.updateStatus(MAIN_AGENT_ID, "running");
 	});
 

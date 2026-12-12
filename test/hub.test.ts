@@ -1,6 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MultiAgentHub, normalizeAgentId } from "../src/hub.ts";
+import { buildMailDeliveryPayload, MAIL_CUSTOM_TYPE } from "../src/mail.ts";
 import { type AgentHandle, type DeliveryMode, MAIN_AGENT_ID, type MailEnvelope } from "../src/types.ts";
 
 interface MockHandleRecord {
@@ -331,5 +332,85 @@ describe("MultiAgentHub", () => {
 		});
 		assert.equal(normalReply.envelope.directHumanReply, undefined);
 		assert.equal(mainMock.delivered.at(-1)!.triggerTurn, true);
+	});
+
+	it("marks only specific envelope ids read via markMailRead while preserving newer unread mail", async () => {
+		const hub = new MultiAgentHub();
+		hub.registerMain({ cwd: "/repo" }, createMockHandle().handle);
+		hub.registerAgent({ id: "worker", role: "worker", cwd: "/repo", handle: createMockHandle().handle });
+
+		const m1 = await hub.sendMail({ from: "worker", to: MAIN_AGENT_ID, content: "p1", delivery: "inbox" });
+		const m2 = await hub.sendMail({ from: "worker", to: MAIN_AGENT_ID, content: "p2", delivery: "inbox" });
+		const m3 = await hub.sendMail({ from: "worker", to: MAIN_AGENT_ID, content: "p3", delivery: "inbox" });
+
+		assert.equal(hub.hasUnreadMail(MAIN_AGENT_ID), true);
+		assert.equal(hub.getSnapshot(MAIN_AGENT_ID)?.unreadCount, 3);
+
+		let changes = 0;
+		const unsub = hub.subscribe(() => changes++);
+		try {
+			const readFirstTwo = hub.markMailRead(MAIN_AGENT_ID, [m1.envelope.id, m2.envelope.id]);
+			assert.deepEqual(readFirstTwo.map((m) => m.id), [m1.envelope.id, m2.envelope.id]);
+			assert.equal(changes, 1);
+			assert.deepEqual(m1.envelope.readBy, [MAIN_AGENT_ID]);
+			assert.deepEqual(m2.envelope.readBy, [MAIN_AGENT_ID]);
+			assert.deepEqual(m3.envelope.readBy, []);
+			assert.deepEqual(hub.getUnreadMail(MAIN_AGENT_ID).map((m) => m.id), [m3.envelope.id]);
+			assert.equal(hub.hasUnreadMail(MAIN_AGENT_ID), true);
+
+			// Re-marking already-read or unknown ids is a no-op.
+			assert.deepEqual(hub.markMailRead(MAIN_AGENT_ID, [m1.envelope.id, "missing"]), []);
+			assert.equal(changes, 1);
+
+			const readLast = hub.markMailRead(MAIN_AGENT_ID, [m3.envelope.id]);
+			assert.deepEqual(readLast.map((m) => m.id), [m3.envelope.id]);
+			assert.equal(hub.hasUnreadMail(MAIN_AGENT_ID), false);
+			assert.equal(hub.getSnapshot(MAIN_AGENT_ID)?.unreadCount, 0);
+		} finally {
+			unsub();
+		}
+	});
+
+	it("maps inbox mail to triggerTurn:false without deliverAs:nextTurn while preserving followUp and steer", () => {
+		const baseEnvelope: MailEnvelope = {
+			id: "m-1-abcd",
+			from: "admin",
+			to: [MAIN_AGENT_ID],
+			broadcast: false,
+			content: "status update",
+			delivery: "inbox",
+			effectiveDelivery: "inbox",
+			hopCount: 0,
+			timestamp: 1_700_000_000_000,
+			readBy: [],
+		};
+
+		const inbox = buildMailDeliveryPayload(baseEnvelope, "inbox", false);
+		assert.equal(inbox.message.customType, MAIL_CUSTOM_TYPE);
+		assert.equal(inbox.message.display, true);
+		assert.deepEqual(inbox.options, { triggerTurn: false });
+		assert.equal(Object.hasOwn(inbox.options, "deliverAs"), false);
+
+		const downgraded = buildMailDeliveryPayload(
+			{ ...baseEnvelope, delivery: "followUp", downgradedReason: "hop limit" },
+			"inbox",
+			false,
+		);
+		assert.deepEqual(downgraded.options, { triggerTurn: false });
+		assert.equal(downgraded.message.details.downgradedReason, "hop limit");
+
+		const followUp = buildMailDeliveryPayload(
+			{ ...baseEnvelope, delivery: "followUp", effectiveDelivery: "followUp" },
+			"followUp",
+			true,
+		);
+		assert.deepEqual(followUp.options, { deliverAs: "followUp", triggerTurn: true });
+
+		const steer = buildMailDeliveryPayload(
+			{ ...baseEnvelope, delivery: "steer", effectiveDelivery: "steer" },
+			"steer",
+			true,
+		);
+		assert.deepEqual(steer.options, { deliverAs: "steer", triggerTurn: true });
 	});
 });

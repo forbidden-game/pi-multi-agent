@@ -9,13 +9,13 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { MultiAgentHub } from "./hub.ts";
+import { MAIL_CUSTOM_TYPE } from "./mail.ts";
 import {
 	type AgentId,
 	type AgentSnapshot,
 	BROADCAST_TARGET,
 	type DeliveryMode,
 	MAIN_AGENT_ID,
-	type MailEnvelope,
 	type MailMessageDetails,
 	type PresetConfig,
 	type SendMailResult,
@@ -25,7 +25,13 @@ import {
 	type WorktreeCleanupResult,
 } from "./types.ts";
 
-export const MAIL_CUSTOM_TYPE = "multiagent:mail";
+export {
+	buildMailDeliveryPayload,
+	formatMailForPrompt,
+	MAIL_CUSTOM_TYPE,
+	type MailDeliveryPayload,
+	type MailSendOptions,
+} from "./mail.ts";
 
 export interface SpawnAgentResult {
 	snapshot: AgentSnapshot;
@@ -53,21 +59,6 @@ export interface CoordinatorAPI {
 	): Promise<SendMailResult>;
 	waitFor(waiterId: AgentId, options: WaitOptions): Promise<WaitResult>;
 	refreshWorktreeStatus(id: AgentId): Promise<void>;
-}
-
-export function formatMailForPrompt(envelope: MailEnvelope): string {
-	const headerParts = [
-		`[Agent Mail id=${envelope.id}]`,
-		`from=${envelope.from}${envelope.fromHuman ? " (human)" : ""}`,
-		`to=${envelope.broadcast ? "*" : envelope.to.join(",")}`,
-		`delivery=${envelope.effectiveDelivery}`,
-	];
-	if (envelope.replyTo) headerParts.push(`replyTo=${envelope.replyTo}`);
-	if (envelope.downgradedReason) headerParts.push(`note="${envelope.downgradedReason}"`);
-	const humanHint = envelope.fromHuman
-		? `\n[Direct message from the human user — reply via agent_send(to="main", replyTo="${envelope.id}") or answer directly; your response will be displayed to the user without waking main.]`
-		: "";
-	return `${headerParts.join(" ")}${humanHint}\n\n${envelope.content}`;
 }
 
 export function formatSnapshotOneLine(snap: AgentSnapshot): string {
@@ -104,6 +95,20 @@ export function registerMeshTools(pi: ExtensionAPI, selfId: AgentId, coordinator
 		if (message.role !== "custom" || message.customType !== MAIL_CUSTOM_TYPE) return;
 		const details = message.details as MailMessageDetails | undefined;
 		if (details?.envelopeId) coordinator.hub.startMail(selfId, details.envelopeId);
+	});
+
+	// Mark mail read only when the envelope is actually present in a model request's context.
+	// This clears inbox mail flushed mid-run (at turn_end) on the next LLM turn without
+	// prematurely clearing messages still buffered while streaming.
+	pi.on("context", ({ messages }) => {
+		if (!coordinator.hub.hasUnreadMail(selfId)) return;
+		const seenIds: string[] = [];
+		for (const message of messages) {
+			if (message.role !== "custom" || message.customType !== MAIL_CUSTOM_TYPE) continue;
+			const details = message.details as MailMessageDetails | undefined;
+			if (details?.envelopeId) seenIds.push(details.envelopeId);
+		}
+		if (seenIds.length > 0) coordinator.hub.markMailRead(selfId, seenIds);
 	});
 
 	const sendParams = Type.Object({

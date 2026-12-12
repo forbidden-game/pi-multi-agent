@@ -19,11 +19,10 @@ import {
 import type { MultiAgentHub } from "./hub.ts";
 import { discoverPresets, resolveSpawnProfile } from "./presets.ts";
 import {
+	buildMailDeliveryPayload,
 	buildRosterNotice,
 	buildTopologySignature,
 	type CoordinatorAPI,
-	formatMailForPrompt,
-	MAIL_CUSTOM_TYPE,
 	registerMeshTools,
 	type SpawnAgentResult,
 	type StopAgentResult,
@@ -33,7 +32,6 @@ import {
 	type AgentId,
 	type DeliveryMode,
 	type MailEnvelope,
-	type MailMessageDetails,
 	type PresetConfig,
 	type SpawnOptions,
 	type WaitOptions,
@@ -325,36 +323,19 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 
 			const handle: AgentHandle = {
 				deliverMail: async (envelope: MailEnvelope, effectiveDelivery: DeliveryMode, triggerTurn: boolean) => {
-					const details: MailMessageDetails = {
-						envelopeId: envelope.id,
-						from: envelope.from,
-						to: envelope.to,
-						broadcast: envelope.broadcast,
-						delivery: envelope.delivery,
-						effectiveDelivery,
-						replyTo: envelope.replyTo,
-						timestamp: envelope.timestamp,
-						downgradedReason: envelope.downgradedReason,
-					};
-					const msg = {
-						customType: MAIL_CUSTOM_TYPE,
-						content: formatMailForPrompt(envelope),
-						display: true,
-						details,
-					};
-					const deliverAs = effectiveDelivery === "inbox" ? "nextTurn" : effectiveDelivery;
+					const { message, options } = buildMailDeliveryPayload(envelope, effectiveDelivery, triggerTurn);
 
 					// Keep P2P messaging non-blocking:
 					// - Passive inbox writes and queueing into a busy session resolve immediately.
 					// - Waking an idle session launches the turn in the background.
-					if (!triggerTurn || childSession.isStreaming) {
-						await childSession.sendCustomMessage(msg, { deliverAs, triggerTurn });
+					if (!options.triggerTurn || childSession.isStreaming) {
+						await childSession.sendCustomMessage(message, options);
 					} else {
 						this.hub.updateStatus(id, "running", { currentActivity: `mail from ${envelope.from}` });
-						void childSession.sendCustomMessage(msg, { deliverAs, triggerTurn }).catch((err) => {
-							const message = err instanceof Error ? err.message : String(err);
-							this.hub.recordActivity(id, "error", message);
-							this.hub.updateStatus(id, "error", { lastError: message });
+						void childSession.sendCustomMessage(message, options).catch((err) => {
+							const errMsg = err instanceof Error ? err.message : String(err);
+							this.hub.recordActivity(id, "error", errMsg);
+							this.hub.updateStatus(id, "error", { lastError: errMsg });
 						});
 					}
 					return "queued";
@@ -483,7 +464,6 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 
 			let lastTopologySig = "";
 			childPi.on("before_agent_start", () => {
-				this.hub.markInboxRead(agentId);
 				const sig = buildTopologySignature(agentId, this.hub);
 				if (sig !== lastTopologySig) {
 					lastTopologySig = sig;
@@ -514,7 +494,6 @@ export class MultiAgentCoordinator implements CoordinatorAPI {
 
 		switch (event.type) {
 			case "agent_start": {
-				this.hub.markInboxRead(id);
 				this.hub.updateStatus(id, "running", { currentActivity: "thinking..." });
 				break;
 			}

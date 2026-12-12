@@ -364,19 +364,35 @@ export class MultiAgentHub {
 		this.emitChange();
 	}
 
-	markInboxRead(agentId: AgentId): MailEnvelope[] {
+	hasUnreadMail(agentId: AgentId): boolean {
+		const agent = this.agents.get(agentId);
+		return agent !== undefined && agent.unreadIds.size > 0;
+	}
+
+	markMailRead(agentId: AgentId, envelopeIds: Iterable<string>): MailEnvelope[] {
 		const agent = this.agents.get(agentId);
 		if (!agent || agent.unreadIds.size === 0) return [];
+		const targetIds = new Set<string>();
+		for (const id of envelopeIds) {
+			if (agent.unreadIds.has(id)) targetIds.add(id);
+		}
+		if (targetIds.size === 0) return [];
 		const read: MailEnvelope[] = [];
 		for (const env of this.mailLog) {
-			if (agent.unreadIds.has(env.id)) {
+			if (targetIds.has(env.id)) {
 				if (!env.readBy.includes(agentId)) env.readBy.push(agentId);
 				read.push(env);
 			}
 		}
-		agent.unreadIds.clear();
+		for (const id of targetIds) agent.unreadIds.delete(id);
 		this.emitChange();
 		return read;
+	}
+
+	markInboxRead(agentId: AgentId): MailEnvelope[] {
+		const agent = this.agents.get(agentId);
+		if (!agent || agent.unreadIds.size === 0) return [];
+		return this.markMailRead(agentId, [...agent.unreadIds]);
 	}
 
 	resetAutoHops(agentId?: AgentId): void {
